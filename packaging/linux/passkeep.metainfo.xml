@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>passkeep</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Passkeep</name>
+  <summary>Password manager protected by a master password</summary>
+  <summary xml:lang="fr">Gestionnaire de mots de passe protégé par un mot de passe maître</summary>
+  <description>
+    <p>Passkeep keeps identifiers (email addresses or user names) and their passwords in a vault
+    encrypted with XChaCha20-Poly1305, with a key derived from the master password by Argon2id.</p>
+    <p>It generates passwords under constraints, flags weak and reused passwords, clears the
+    clipboard after a copy, locks itself after a period of inactivity, and imports or exports
+    encrypted backups and the CSV files of other password managers.</p>
+  </description>
+  <launchable type="desktop-id">passkeep.desktop</launchable>
+  <categories>
+    <category>Utility</category>
+    <category>Security</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+</component>

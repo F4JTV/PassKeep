@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Passkeep
+GenericName=Password Manager
+GenericName[fr]=Gestionnaire de mots de passe
+Comment=Keep your identifiers and passwords in an encrypted vault
+Comment[fr]=Vos identifiants et mots de passe dans un coffre chiffré
+Exec=passkeep
+Icon=passkeep
+Terminal=false
+Categories=Utility;Security;Qt;
+Keywords=password;vault;security;generator;mot de passe;coffre;
+StartupWMClass=passkeep
