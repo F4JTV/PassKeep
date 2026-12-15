@@ -17,3 +17,11 @@ passkeep_add_test(tst_vaultfile)
 passkeep_add_test(tst_csv)
 passkeep_add_test(tst_passwordtools)
 passkeep_add_test(tst_vault)
+passkeep_add_test(tst_quickunlock)
+target_sources(tst_quickunlock PRIVATE fakebiometrics.h)
+
+# Linux fingerprint back end: skipped by ctest, run by tests/linux/run_fprintd_mock_tests.sh
+# against a stand-in for fprintd.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    passkeep_add_test(tst_linuxfingerprint)
+endif()

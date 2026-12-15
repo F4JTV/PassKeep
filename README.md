@@ -29,6 +29,9 @@ by a single master password. The interface is in French.
 - **Clipboard**: a copied password or identifier is removed after 10 seconds to 5 minutes
   (30 seconds by default), with a countdown and a button to clear it at once. The clipboard is
   only cleared if it still holds what Passkeep put there.
+- **Biometric unlock** on Android (fingerprint), Windows (Windows Hello) and Linux (fingerprint
+  reader handled by fprintd), chosen in the settings: *Déverrouillage du coffre* → master
+  password or biometrics. The master password always remains accepted.
 - **Master password change**, with a new encryption key.
 - Light, dark or system theme; phone, tablet and desktop layouts.
 
@@ -65,6 +68,37 @@ unlocked, since they are displayed. Copies made by Qt and the QML engine (text f
 cannot all be erased: wiping is best effort, as in any application built on a garbage-collected
 or implicitly shared string type.
 
+**Biometric unlock.** Biometrics never replace the master password: they protect a copy of the
+vault data key with the operating system, which only gives it back after a biometric check.
+
+- Android: the data key is encrypted (AES-256-GCM) by a key of the Android Keystore created with
+  *user authentication required* for every use, strong biometrics only (class 3: fingerprint, or
+  face where the phone rates it class 3; the phone's PIN or pattern is not accepted), and
+  *invalidated by biometric enrollment*: adding a fingerprint makes it unusable. The key never
+  leaves the secure hardware of the phone. The prompt is the system's `BiometricPrompt`
+  (`packaging/android/src/fr/passkeep/app/BiometricHelper.java`).
+- Windows: Windows Hello keeps an RSA key pair (in the TPM when the PC has one) usable only after a
+  Windows Hello check, which also accepts the Windows Hello PIN. Its signature of a random
+  challenge is deterministic; hashed with BLAKE2b, it gives the key that seals the data key with
+  XChaCha20-Poly1305 (same scheme as the Windows Hello quick unlock of KeePassXC).
+- Linux: the fingerprint is checked by fprintd (system D-Bus service `net.reactivated.Fprint`;
+  polkit lets the active session use the reader without a password). Linux has no service that
+  releases a key only after a match, so the data key is sealed with XChaCha20-Poly1305 by a random
+  *session key* kept in the user keyring of the kernel (`add_key`/`keyctl`), never written to
+  disk; fprintd's answer gates its use. The session key disappears at the end of the session or
+  at the next restart: the master password then opens the vault once, and a new session key is
+  stored at once (without a fingerprint: the user has just proved who they are). Programs running
+  in the user's session can read the session key, so on Linux the fingerprint is a convenience
+  for the session, not an extra protection; at rest, the vault is protected by the master password
+  only, as before.
+- The protected data key is stored in `biometric.json` next to the vault. It is useless without
+  the device's biometric check, is never part of a backup, and is removed when biometrics are
+  turned off, when the fingerprints of the phone change, when it no longer opens the vault, or
+  when the vault is deleted. A master password change creates a new data key: a biometric check
+  renews the protected copy at once (or biometrics are turned off if it is cancelled).
+- The master password is still needed on another device, after a change of fingerprints, and to
+  open a backup.
+
 **Other measures.**
 - Android: screenshots and screen recording are blocked, and the application thumbnail is blank
   in the recent applications (`FLAG_SECURE`). Copied passwords are flagged as sensitive, so
@@ -87,8 +121,10 @@ or implicitly shared string type.
 | Linux | `~/.local/share/Passkeep/Passkeep` |
 | Android | the application's private storage (included in the Android backup if it is enabled; the vault stays encrypted) |
 
-The folder holds `vault.pkv` (the encrypted vault), `settings.ini` (preferences, no secrets) and
-`passkeep.lock` (except on Android). The `PASSKEEP_DATA_DIR` environment variable selects another folder.
+The folder holds `vault.pkv` (the encrypted vault), `settings.ini` (preferences, no secrets),
+`biometric.json` (the data key protected by Android, Windows Hello or the Linux session key, when
+biometric unlock is on)
+and `passkeep.lock` (except on Android). The `PASSKEEP_DATA_DIR` environment variable selects another folder.
 
 ## Building
 
@@ -99,15 +135,20 @@ The version is set in `CMakeLists.txt` (`project(Passkeep VERSION ...)`).
 ```bash
 packaging/linux/build_linux.sh --install-deps --tests   # first time: dependencies, build, tests
 packaging/linux/make_deb.sh                             # build/passkeep_<version>_ubuntu24.04_amd64.deb
-sudo apt install ./build/passkeep_1.0.0_ubuntu24.04_amd64.deb
+sudo apt install ./build/passkeep_1.2.0_ubuntu24.04_amd64.deb
 ```
 
 Ubuntu 24.04 ships Qt 6.4 and Ubuntu 26.04 Qt 6.10; the same scripts work on both (and on
 Debian 12 and 13), and the package name says which distribution it was built on. The package
-recommends `qt6-translations-l10n` (French texts of the Qt dialogs) and `qt6-gtk-platformtheme`
-(native file dialogs on GNOME).
+recommends `qt6-translations-l10n` (French texts of the Qt dialogs), `qt6-gtk-platformtheme`
+(native file dialogs on GNOME) and `fprintd` (fingerprint unlock; enrol a finger in the system
+settings, *Users > Fingerprint Login*, or with `fprintd-enroll`).
 
 ### Windows (Visual Studio 2022 or later, Qt 6.4 or later for MSVC — 6.8 LTS recommended, Inno Setup 6)
+
+Windows Hello needs the C++/WinRT headers of the Windows SDK (10.0.17763 or later), installed with
+the *Desktop development with C++* workload of Visual Studio; the code is built in C++20 with
+MSVC and linked with `WindowsApp.lib`.
 
 From the **x64 Native Tools Command Prompt for VS 2022**:
 
@@ -126,7 +167,9 @@ Without a Qt path, the script uses `%QTDIR%`, else the highest `C:\Qt\6.*\msvc20
 
 ### Android (Qt 6.11 or later, from Ubuntu 24.04 or 26.04)
 
-The application targets Android 16 (API 36) and runs on Android 9 and later.
+The application targets Android 16 (API 36) and runs on Android 9 and later. The biometric unlock
+uses the `USE_BIOMETRIC` permission (granted at installation) and a Java helper in
+`packaging/android/src`, compiled with the application: nothing more to install.
 
 1. Build tools and JDK 21: `sudo apt install openjdk-21-jdk cmake ninja-build`
 2. Qt, with the Qt online installer: in Qt 6.11 (or later), select **Desktop gcc 64-bit** and
@@ -149,7 +192,7 @@ The application targets Android 16 (API 36) and runs on Android 9 and later.
 
    ```bash
    packaging/android/build_android.sh --setup-sdk
-   adb install -r build-android/dist/Passkeep-1.0.0.apk
+   adb install -r build-android/dist/Passkeep-1.2.0.apk
    ```
 
 The script finds the newest Qt for Android in `~/Qt` (or the one given:
@@ -159,14 +202,21 @@ processors built. Without a release key, the APK is signed with a test key.
 ### Tests
 
 `-DPASSKEEP_BUILD_TESTS=ON` (or `build_linux.sh --tests`, `build_windows.bat --tests`) builds
-five Qt Test suites, run with `ctest`:
+seven Qt Test suites, run with `ctest`:
 
 - `tst_crypto`: Argon2id against the reference implementation, authenticated encryption, tampering;
 - `tst_vaultfile`: file format, wrong password, modified header or payload, forged parameters;
 - `tst_csv`: CSV parsing and the formats of the managers listed above, round trip;
 - `tst_passwordtools`: generator constraints and uniformity, strength estimate;
 - `tst_vault`: vault life cycle, master password change, backup and CSV import/export with
-  duplicates, retry delay, clipboard clearing.
+  duplicates, retry delay, clipboard clearing;
+- `tst_quickunlock`: biometric unlock with a test back end: enabling, unlocking, cancel, key
+  invalidated, renewal after a master password change, stale key, deleted vault, Linux session
+  key;
+- `tst_linuxfingerprint` (Linux): the fprintd back end against `tests/linux/mock_fprintd.py`, a
+  stand-in for fprintd on a private D-Bus bus. `ctest` skips it; run it with
+  `tests/linux/run_fprintd_mock_tests.sh build` (needs `dbus-daemon`, `python3-dbus`,
+  `python3-gi`).
 
 ## Project layout
 
@@ -182,17 +232,21 @@ src/                  C++ back end
   csvio.*             CSV parsing, import and export
   secureclipboard.*   clipboard with automatic clearing (Clipboard)
   autolock.*          automatic lock (AutoLock)
+  quickunlock.*       unlock method and biometric unlock (Biometrics)
+  biometrics/         back ends: Android Keystore + BiometricPrompt, Windows Hello,
+                      Linux fprintd + kernel keyring
   appsettings.*       preferences (Prefs)
   platform.*          version, data folder, Android window flags and safe area (App)
   fileio.*            local files and Android content:// documents
 qml/                  interface (French)
 resources/icons/      Material Design icons and the application icon
 third_party/monocypher/
-tests/                Qt Test suites
+tests/                Qt Test suites (fakebiometrics.h: test back end; linux/: fprintd stand-in)
 packaging/
   linux/              build_linux.sh, make_deb.sh, desktop entry, metainfo, icons
   windows/            build_windows.bat, passkeep.iss (Inno Setup), passkeep.rc.in, passkeep.ico
-  android/            build_android.sh, res/ (launcher icons, application name)
+  android/            build_android.sh, res/ (launcher icons, application name),
+                      src/ (Java helper of the biometric unlock)
 tools/make_icons.py   renders the application icon for every platform (rsvg-convert, Pillow)
 ```
 
