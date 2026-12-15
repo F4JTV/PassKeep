@@ -17,6 +17,9 @@ class AppSettings : public QObject
     Q_PROPERTY(bool lockOnHide READ lockOnHide WRITE setLockOnHide NOTIFY changed)
     // 0: system, 1: light, 2: dark
     Q_PROPERTY(int theme READ theme WRITE setTheme NOTIFY changed)
+    // 0: master password, 1: biometrics (Android, Windows Hello). Changed through QuickUnlock,
+    // which protects the vault key first.
+    Q_PROPERTY(int unlockMethod READ unlockMethod NOTIFY changed)
 
     // Password generator
     Q_PROPERTY(int genLength READ genLength WRITE setGenLength NOTIFY changed)
@@ -41,6 +44,8 @@ public:
     void setLockOnHide(bool on);
     int theme() const;
     void setTheme(int theme);
+    int unlockMethod() const;
+    void setUnlockMethod(int method);
 
     int genLength() const;
     void setGenLength(int v);

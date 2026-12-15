@@ -63,6 +63,14 @@ public:
     // --- Vault ----------------------------------------------------------------------------------
     Q_INVOKABLE void create(const QString &masterPassword);          // -> createFinished
     Q_INVOKABLE void unlock(const QString &masterPassword);          // -> unlockFinished
+    // Biometric unlock: opens the vault with its data key, without key derivation.
+    // done(ok, keyMismatch, message) runs on the GUI thread; keyMismatch: the key does not open
+    // this vault. On success unlockFinished(true) is emitted as well.
+    void unlockWithKey(const Crypto::SecureBuffer &dataKey,
+                       std::function<void(bool ok, bool keyMismatch, const QString &message)> done);
+    // Copy of the data key while the vault is unlocked (empty otherwise), to protect it with
+    // biometrics.
+    Crypto::SecureBuffer dataKeyCopy() const;
     Q_INVOKABLE void lock();
     Q_INVOKABLE void changeMasterPassword(const QString &current, const QString &next); // -> changePasswordFinished
     // Forgotten master password: deletes the (locked) vault file.
@@ -112,11 +120,14 @@ signals:
     void importReady(bool ok, const QString &message);
     // The vault could not be written to disk after a change.
     void saveFailed(const QString &message);
+    // The data key was replaced (master password change).
+    void dataKeyChanged();
 
 private:
     struct OpenResult;
 
     void setBusy(bool busy);
+    void adopt(OpenResult &result);
     void setUnlocked(bool unlocked);
     bool save(QString *error);
     QByteArray serialize(const QVector<Entry> &entries) const;   // plain JSON: wipe after use

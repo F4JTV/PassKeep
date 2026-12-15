@@ -2,6 +2,7 @@
 #include "autolock.h"
 #include "generatorservice.h"
 #include "platform.h"
+#include "quickunlock.h"
 #include "secureclipboard.h"
 #include "vault.h"
 
@@ -108,6 +109,7 @@ int main(int argc, char *argv[])
     GeneratorService generator(&settings);
     Platform platform(dataDir, portable, alreadyRunning);
     AutoLock autoLock(&vault, &settings);
+    QuickUnlock quickUnlock(&vault, &settings, &autoLock, dataDir, Biometrics::createPlatformBackend());
 
     registerSingleton("Vault", &vault);
     registerSingleton("Prefs", &settings);
@@ -115,6 +117,7 @@ int main(int argc, char *argv[])
     registerSingleton("Clipboard", &clipboard);
     registerSingleton("App", &platform);
     registerSingleton("AutoLock", &autoLock);
+    registerSingleton("Biometrics", &quickUnlock);
 
     QQmlApplicationEngine engine;
     engine.addImportPath(QStringLiteral("qrc:/qt/qml"));

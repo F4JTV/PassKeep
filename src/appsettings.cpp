@@ -28,6 +28,8 @@ bool AppSettings::lockOnHide() const { return get("security/lockOnHide", false).
 void AppSettings::setLockOnHide(bool on) { set("security/lockOnHide", on); }
 int AppSettings::theme() const { return qBound(0, get("appearance/theme", 0).toInt(), 2); }
 void AppSettings::setTheme(int theme) { set("appearance/theme", qBound(0, theme, 2)); }
+int AppSettings::unlockMethod() const { return qBound(0, get("security/unlockMethod", 0).toInt(), 1); }
+void AppSettings::setUnlockMethod(int method) { set("security/unlockMethod", qBound(0, method, 1)); }
 
 int AppSettings::genLength() const
 {

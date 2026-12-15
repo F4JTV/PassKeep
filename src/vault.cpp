@@ -271,16 +271,71 @@ void Vault::unlock(const QString &masterPassword)
                 emit unlockFinished(false, errorMessage(r->error, false));
                 return;
             }
-            m_failedAttempts = 0;
-            m_header = r->header;
-            m_dataKey = std::move(r->dataKey);
-            m_sessionKey = std::move(r->sessionKey);
-            m_printKey = std::move(r->printKey);
-            m_createdAt = r->created.isValid() ? r->created : QDateTime::currentDateTimeUtc();
-            m_model.reset(std::move(r->entries));
-            setUnlocked(true);
-            emit unlockFinished(true, {});
+            adopt(*r);
         });
+}
+
+void Vault::unlockWithKey(const Crypto::SecureBuffer &dataKey, std::function<void(bool, bool, const QString &)> done)
+{
+    if (m_busy || m_unlocked) {
+        done(false, false, QStringLiteral("Le coffre est occupé."));
+        return;
+    }
+    QByteArray file;
+    QString error;
+    if (!FileIO::read(QUrl::fromLocalFile(m_path), &file, &error)) {
+        done(false, false, error);
+        return;
+    }
+    auto key = std::make_shared<SecureBuffer>(dataKey.clone());
+    runAsync<OpenResult>(
+        [file, key] {
+            auto r = std::make_shared<OpenResult>();
+            r->error = VaultFile::parseHeader(file, &r->header);
+            if (r->error != VaultFile::Error::None)
+                return r;
+            // No key derivation: the payload authenticates only with the right data key.
+            SecureBuffer json;
+            r->error = VaultFile::decodePayload(file, r->header, *key, &json);
+            if (r->error != VaultFile::Error::None)
+                return r;
+            r->dataKey = key->clone();
+            r->sessionKey = Crypto::randomKey();
+            r->printKey = Crypto::randomKey();
+            if (!decodeEntries(json, r->sessionKey, r->printKey, &r->entries, &r->created))
+                r->error = VaultFile::Error::Corrupted;
+            return r;
+        },
+        [this, done](std::shared_ptr<OpenResult> r, bool) {
+            if (r->error != VaultFile::Error::None) {
+                // The payload does not authenticate with this key: it belongs to another vault or
+                // to the data key before a master password change.
+                const bool mismatch = r->error == VaultFile::Error::Corrupted;
+                done(false, mismatch, mismatch ? QStringLiteral("La clé enregistrée pour la biométrie n'ouvre pas ce coffre.")
+                                               : errorMessage(r->error, false));
+                return;
+            }
+            adopt(*r);
+            done(true, false, QString());
+        });
+}
+
+void Vault::adopt(OpenResult &r)
+{
+    m_failedAttempts = 0;
+    m_header = r.header;
+    m_dataKey = std::move(r.dataKey);
+    m_sessionKey = std::move(r.sessionKey);
+    m_printKey = std::move(r.printKey);
+    m_createdAt = r.created.isValid() ? r.created : QDateTime::currentDateTimeUtc();
+    m_model.reset(std::move(r.entries));
+    setUnlocked(true);
+    emit unlockFinished(true, {});
+}
+
+Crypto::SecureBuffer Vault::dataKeyCopy() const
+{
+    return m_unlocked ? m_dataKey.clone() : Crypto::SecureBuffer();
 }
 
 void Vault::startRetryDelay()
@@ -355,6 +410,8 @@ void Vault::changeMasterPassword(const QString &current, const QString &next)
                 return;
             }
             emit changePasswordFinished(true, {});
+            // Keys derived from the old data key (biometric unlock) no longer open the vault.
+            emit dataKeyChanged();
         });
 }
 
