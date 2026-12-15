@@ -87,6 +87,20 @@ Page {
         }
     }
 
+    Component {
+        id: syncComponent
+        SyncPage {
+            stack: page.stack
+        }
+    }
+
+    Component {
+        id: googleImportComponent
+        GoogleImportPage {
+            stack: page.stack
+        }
+    }
+
     Connections {
         target: Biometrics
         function onEnableFinished(ok, message) {
@@ -118,6 +132,21 @@ Page {
     ScrollPage {
         anchors.fill: parent
         extraBottom: ApplicationWindow.window ? ApplicationWindow.window.bottomOverlay : 0
+
+        SectionCard {
+            title: qsTr("Synchronisation")
+            subtitle: Sync.configured
+                      ? (Sync.devices.length === 0 ? qsTr("Activée, sans autre appareil associé pour l'instant.")
+                                                   : qsTr("Activée avec %1 appareil(s), en réseau local.").arg(Sync.devices.length))
+                      : qsTr("Retrouvez vos identifiants sur vos autres appareils (Windows, Ubuntu, Android), directement par votre réseau local.")
+
+            Button {
+                Layout.fillWidth: true
+                text: Sync.configured ? qsTr("Gérer la synchronisation") : qsTr("Configurer la synchronisation")
+                icon.source: Theme.icon("sync")
+                onClicked: page.stack.push(syncComponent)
+            }
+        }
 
         SectionCard {
             title: qsTr("Déverrouillage du coffre")
@@ -273,7 +302,7 @@ Page {
 
         SectionCard {
             title: qsTr("Transfert depuis ou vers un autre gestionnaire")
-            subtitle: qsTr("Fichiers CSV de Bitwarden, KeePass/KeePassXC, Chrome, Edge, Firefox, LastPass, 1Password, Dashlane, Proton Pass… ou de votre tableur (colonnes name, url, username, password, notes).")
+            subtitle: qsTr("Fichiers CSV de Bitwarden, KeePass/KeePassXC, Chrome, Edge, Firefox, LastPass, 1Password, Dashlane, Proton Pass… ou de votre tableur (colonnes name, url, username, password, notes), et comptes de Google Authenticator.")
 
             Button {
                 Layout.fillWidth: true
@@ -281,6 +310,13 @@ Page {
                 icon.source: Theme.icon("download")
                 enabled: !Vault.busy
                 onClicked: page.chooseFile("importCsv", false, "csv", qsTr("Fichier CSV (*.csv *.txt)"), "")
+            }
+            Button {
+                Layout.fillWidth: true
+                text: qsTr("Importer depuis Google Authenticator…")
+                icon.source: Theme.icon("qr_code")
+                enabled: !Vault.busy
+                onClicked: page.stack.push(googleImportComponent)
             }
             Button {
                 Layout.fillWidth: true
@@ -334,7 +370,7 @@ Page {
             }
             Label {
                 Layout.fillWidth: true
-                text: qsTr("Logiciel libre sous licence GPL 3.0. Icônes : Material Design (Apache 2.0).")
+                text: qsTr("Logiciel libre sous licence GPL 3.0. Icônes : Material Design (Apache 2.0). Lecture des QR codes : quirc (ISC).")
                 color: Material.secondaryTextColor
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap

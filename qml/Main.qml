@@ -117,6 +117,14 @@ ApplicationWindow {
     }
 
     Connections {
+        target: Sync
+        function onSynced(deviceName, received, sent) {
+            if (received > 0)
+                window.toast(qsTr("Synchronisé avec %1 : %2 changement(s) reçu(s).").arg(deviceName).arg(received))
+        }
+    }
+
+    Connections {
         target: Clipboard
         function onCopied(sensitive) {
             window.toast(sensitive && Prefs.clipboardSeconds > 0

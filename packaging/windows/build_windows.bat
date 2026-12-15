@@ -106,7 +106,8 @@ if exist "%DIST%" rmdir /s /q "%DIST%"
 mkdir "%DIST%" || goto fail
 copy /y "%BUILD%\passkeep.exe" "%DIST%\" >nul || goto fail
 
-"%QT%\bin\windeployqt.exe" --release --qmldir "%ROOT%\qml" --no-compiler-runtime ^
+rem The QML of the built module only: the camera page of Android (Qt Multimedia) is not part of it.
+"%QT%\bin\windeployqt.exe" --release --qmldir "%BUILD%\Passkeep" --no-compiler-runtime ^
     --translations fr --no-system-d3d-compiler --no-opengl-sw "%DIST%\passkeep.exe" || goto fail
 
 rem Visual C++ runtime next to the program: no separate installation needed.

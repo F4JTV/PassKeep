@@ -3,8 +3,9 @@
 #
 # Needs:
 #   - Qt for Android 6.11 or later and Qt for the desktop of the same version, installed with the
-#     Qt online installer (components "Android" and "Desktop gcc 64-bit"), e.g.
-#     ~/Qt/6.11.3/android_arm64_v8a and ~/Qt/6.11.3/gcc_64.
+#     Qt online installer (components "Android" and "Desktop gcc 64-bit", and the additional
+#     library "Qt Multimedia" for the QR code scanner), e.g. ~/Qt/6.11.3/android_arm64_v8a and
+#     ~/Qt/6.11.3/gcc_64.
 #   - Android SDK command-line tools (e.g. ~/Android/Sdk, as set up by Android Studio or by Qt
 #     Creator in Preferences > Devices > Android); --setup-sdk installs the NDK 27.2.12479018,
 #     the android-36 platform and build-tools 36 if they are missing.
@@ -114,6 +115,9 @@ QT_VERSION_DIR="$(basename "$(dirname "$QT_ANDROID")")"
 case "$QT_VERSION_DIR" in
     6.[0-9].*|6.10.*) die "Qt $QT_VERSION_DIR is too old for Android 16 (API 36): install Qt 6.11 or later" ;;
 esac
+
+[ -d "$QT_ANDROID/lib/cmake/Qt6Multimedia" ] \
+    || die "Qt Multimedia not found in $QT_ANDROID: add the \"Qt Multimedia\" additional library of Qt $QT_VERSION_DIR with the Qt maintenance tool (camera QR code scanner)"
 
 if [ -z "${QT_HOST_PATH:-}" ]; then
     for candidate in "$QT_ANDROID/../gcc_64" "$QT_ANDROID/../linux_gcc_64"; do

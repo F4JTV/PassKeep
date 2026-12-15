@@ -7,6 +7,8 @@ TextField {
     id: field
 
     property bool revealed: false
+    property string showText: qsTr("Afficher le mot de passe")
+    property string hideText: qsTr("Masquer le mot de passe")
 
     echoMode: revealed ? TextInput.Normal : TextInput.Password
     inputMethodHints: Qt.ImhNoPredictiveText | Qt.ImhNoAutoUppercase | Qt.ImhSensitiveData
@@ -22,7 +24,7 @@ TextField {
         anchors.verticalCenter: parent.verticalCenter
         focusPolicy: Qt.NoFocus
         icon.source: Theme.icon(field.revealed ? "visibility_off" : "visibility")
-        Accessible.name: field.revealed ? qsTr("Masquer le mot de passe") : qsTr("Afficher le mot de passe")
+        Accessible.name: field.revealed ? field.hideText : field.showText
         ToolTip.visible: hovered
         ToolTip.text: Accessible.name
         onClicked: field.revealed = !field.revealed

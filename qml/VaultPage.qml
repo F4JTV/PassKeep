@@ -29,6 +29,26 @@ Page {
         subtitle: Vault.count === 0 ? qsTr("Coffre vide")
                 : (Vault.count === 1 ? qsTr("1 identifiant") : qsTr("%1 identifiants").arg(Vault.count))
 
+        // Sync: spins while a sync runs; a click syncs now, a long press opens the sync page.
+        ToolButton {
+            id: syncButton
+            visible: Sync.configured
+            icon.source: Theme.icon("sync")
+            Accessible.name: Sync.syncing ? qsTr("Synchronisation en cours") : qsTr("Synchroniser maintenant")
+            ToolTip.visible: hovered
+            ToolTip.text: Accessible.name
+            onClicked: Sync.syncNow()
+            onPressAndHold: page.stack.push(syncComponent)
+
+            RotationAnimator on rotation {
+                running: Sync.syncing
+                from: 360
+                to: 0
+                duration: 1200
+                loops: Animation.Infinite
+                onStopped: syncButton.rotation = 0
+            }
+        }
         ToolButton {
             icon.source: Theme.icon("dice")
             Accessible.name: qsTr("Générateur de mots de passe")
@@ -73,6 +93,12 @@ Page {
     Component {
         id: settingsComponent
         SettingsPage {
+            stack: page.stack
+        }
+    }
+    Component {
+        id: syncComponent
+        SyncPage {
             stack: page.stack
         }
     }
@@ -229,11 +255,11 @@ Page {
     }
 
     Shortcut {
-        sequence: StandardKey.Find
+        sequences: [StandardKey.Find]
         onActivated: searchField.forceActiveFocus()
     }
     Shortcut {
-        sequence: StandardKey.New
+        sequences: [StandardKey.New]
         onActivated: page.addEntry()
     }
 }

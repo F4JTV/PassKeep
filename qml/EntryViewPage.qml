@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
+import QtQuick.Controls.impl
 import QtQuick.Layouts
 import Passkeep.Core
 
@@ -14,6 +15,7 @@ Page {
     // Decrypted only while shown; hidden again after a while.
     property string shownPassword: ""
     property string notesText: ""
+    readonly property bool hasPassword: info.hasPassword !== false
 
     function toast(message) {
         var w = ApplicationWindow.window
@@ -39,6 +41,22 @@ Page {
     }
 
     Component.onCompleted: refresh()
+
+    // Changed or deleted by a sync with another device.
+    Connections {
+        target: Vault
+        function onContentChanged() {
+            if (Vault.entry(page.entryId).id === undefined) {
+                if (page.StackView.status === StackView.Active) {
+                    page.toast(qsTr("Cet identifiant a été supprimé sur un autre appareil."))
+                    page.stack.pop()
+                }
+                return
+            }
+            page.refresh()
+        }
+    }
+
     Component.onDestruction: {
         shownPassword = ""
         notesText = ""
@@ -135,11 +153,13 @@ Page {
             FieldRow {
                 iconName: "key"
                 caption: qsTr("Mot de passe")
-                value: page.shownPassword.length > 0 ? page.shownPassword : "••••••••••••"
+                value: !page.hasPassword ? qsTr("Aucun mot de passe enregistré")
+                       : page.shownPassword.length > 0 ? page.shownPassword : "••••••••••••"
                 monospace: page.shownPassword.length > 0
                 selectable: page.shownPassword.length > 0
 
                 ToolButton {
+                    visible: page.hasPassword
                     icon.source: Theme.icon(page.shownPassword.length > 0 ? "visibility_off" : "visibility")
                     Accessible.name: page.shownPassword.length > 0 ? qsTr("Masquer") : qsTr("Afficher")
                     ToolTip.visible: hovered
@@ -147,6 +167,7 @@ Page {
                     onClicked: page.togglePassword()
                 }
                 ToolButton {
+                    visible: page.hasPassword
                     icon.source: Theme.icon("copy")
                     Accessible.name: qsTr("Copier le mot de passe")
                     ToolTip.visible: hovered
@@ -163,7 +184,7 @@ Page {
             Label {
                 Layout.fillWidth: true
                 Layout.leftMargin: 34
-                visible: page.shownPassword.length === 0 && page.info.strengthLabel !== undefined
+                visible: page.hasPassword && page.shownPassword.length === 0 && page.info.strengthLabel !== undefined
                 text: qsTr("Robustesse : %1").arg(page.info.strengthLabel)
                 color: page.info.strength <= 1 ? Theme.strengthColor(page.info.strength) : Material.secondaryTextColor
                 font.pixelSize: 12
@@ -176,6 +197,53 @@ Page {
                 color: Theme.warning
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap
+            }
+
+            MenuSeparator {
+                Layout.fillWidth: true
+                visible: totpRow.visible
+            }
+
+            RowLayout {
+                id: totpRow
+                Layout.fillWidth: true
+                visible: page.info.hasTotp === true
+                spacing: 12
+
+                IconImage {
+                    Layout.alignment: Qt.AlignTop
+                    Layout.topMargin: 4
+                    source: Theme.icon("otp")
+                    sourceSize: Qt.size(22, 22)
+                    color: Material.secondaryTextColor
+                    Accessible.ignored: true
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Code de double authentification")
+                        font.pixelSize: 12
+                        color: Material.secondaryTextColor
+                        wrapMode: Text.WordWrap
+                    }
+                    TotpCode {
+                        Layout.fillWidth: true
+                        entryId: page.info.hasTotp === true ? page.entryId : ""
+                        active: totpRow.visible && page.StackView.status === StackView.Active
+                                && Qt.application.state === Qt.ApplicationActive
+                        onActivated: Vault.copyTotp(page.entryId)
+                    }
+                }
+                ToolButton {
+                    Layout.alignment: Qt.AlignVCenter
+                    icon.source: Theme.icon("copy")
+                    Accessible.name: qsTr("Copier le code")
+                    ToolTip.visible: hovered
+                    ToolTip.text: Accessible.name
+                    onClicked: Vault.copyTotp(page.entryId)
+                }
             }
 
             MenuSeparator {
@@ -226,7 +294,8 @@ Page {
     ConfirmDialog {
         id: deleteDialog
         title: qsTr("Supprimer cet identifiant ?")
-        text: qsTr("« %1 » (%2) sera définitivement supprimé du coffre.")
+        text: (Sync.configured ? qsTr("« %1 » (%2) sera définitivement supprimé du coffre, et de vos appareils synchronisés.")
+                              : qsTr("« %1 » (%2) sera définitivement supprimé du coffre."))
               .arg(page.info.service !== undefined ? page.info.service : "")
               .arg(page.info.identifier !== undefined ? page.info.identifier : "")
         acceptText: qsTr("Supprimer")
