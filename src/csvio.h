@@ -23,16 +23,20 @@ struct ImportResult
 {
     QVector<PlainEntry> entries;
     int skipped = 0;          // rows without identifier and password (notes, cards...)
+    int totpImported = 0;     // two-factor keys read
+    int totpRejected = 0;     // two-factor values that are not usable keys: kept in the notes
     QString format;           // recognised application, for the user
     QString error;            // set when nothing could be read
 };
 
 // Recognised headers (case and accents ignored): Passkeep, Bitwarden, KeePass/KeePassXC, Chrome,
 // Edge, Brave, Firefox, LastPass, Dashlane, 1Password, Proton Pass, and generic files with columns
-// such as name/title, url, username/login/email, password, notes.
+// such as name/title, url, username/login/email, password, notes, totp/otpauth. Two-factor keys
+// are stored as canonical otpauth:// URIs.
 ImportResult importEntries(const QByteArray &data);
 
-// Columns: name, url, username, password, notes (the "Chrome" layout, read by most managers).
+// Columns: name, url, username, password, notes (the "Chrome" layout, read by most managers),
+// then totp (otpauth:// URI), the column Proton Pass, LastPass and KeePassXC use.
 QByteArray exportEntries(const QVector<PlainEntry> &entries);
 
 } // namespace Csv

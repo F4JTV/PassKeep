@@ -57,6 +57,8 @@ QJsonObject PlainEntry::toJson() const
         o.insert(QStringLiteral("url"), url);
     if (!notes.isEmpty())
         o.insert(QStringLiteral("notes"), notes);
+    if (!totp.isEmpty())
+        o.insert(QStringLiteral("totp"), totp);
     o.insert(QStringLiteral("created"), isoDate(created));
     o.insert(QStringLiteral("modified"), isoDate(modified));
     return o;
@@ -75,6 +77,7 @@ PlainEntry PlainEntry::fromJson(const QJsonObject &o)
     e.password = o.value(QStringLiteral("password")).toString();
     e.url = o.value(QStringLiteral("url")).toString();
     e.notes = o.value(QStringLiteral("notes")).toString();
+    e.totp = o.value(QStringLiteral("totp")).toString();
     e.created = QDateTime::fromString(o.value(QStringLiteral("created")).toString(), Qt::ISODateWithMs);
     e.modified = QDateTime::fromString(o.value(QStringLiteral("modified")).toString(), Qt::ISODateWithMs);
     const QDateTime now = QDateTime::currentDateTimeUtc();
@@ -89,6 +92,7 @@ void PlainEntry::wipe()
 {
     Crypto::wipe(password);
     Crypto::wipe(notes);
+    Crypto::wipe(totp);
 }
 
 void Entry::updateSearchKey()

@@ -47,6 +47,11 @@ public:
     int unlockMethod() const;
     void setUnlockMethod(int method);
 
+    // Local network sync: random id of this installation (created on first use) and its name.
+    QString syncDeviceId();
+    QString syncDeviceName() const;
+    void setSyncDeviceName(const QString &name);
+
     int genLength() const;
     void setGenLength(int v);
     bool genLower() const;

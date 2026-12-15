@@ -2,9 +2,16 @@
 #include "autolock.h"
 #include "generatorservice.h"
 #include "platform.h"
+#include "qrimageprovider.h"
+#include "qrreader.h"
+#include "sync/syncservice.h"
 #include "quickunlock.h"
 #include "secureclipboard.h"
 #include "vault.h"
+
+#ifdef PASSKEEP_QR_CAMERA
+#include "qrcamera.h"
+#endif
 
 #include <QCoreApplication>
 #include <QDir>
@@ -110,6 +117,12 @@ int main(int argc, char *argv[])
     Platform platform(dataDir, portable, alreadyRunning);
     AutoLock autoLock(&vault, &settings);
     QuickUnlock quickUnlock(&vault, &settings, &autoLock, dataDir, Biometrics::createPlatformBackend());
+    QrReader qrReader;
+    SyncService syncService(&vault, &settings);
+#ifdef PASSKEEP_QR_CAMERA
+    QrCamera qrCamera;
+    registerSingleton("QrCamera", &qrCamera);
+#endif
 
     registerSingleton("Vault", &vault);
     registerSingleton("Prefs", &settings);
@@ -118,8 +131,11 @@ int main(int argc, char *argv[])
     registerSingleton("App", &platform);
     registerSingleton("AutoLock", &autoLock);
     registerSingleton("Biometrics", &quickUnlock);
+    registerSingleton("QrCode", &qrReader);
+    registerSingleton("Sync", &syncService);
 
     QQmlApplicationEngine engine;
+    engine.addImageProvider(QStringLiteral("qr"), new QrImageProvider);
     engine.addImportPath(QStringLiteral("qrc:/qt/qml"));
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
                      [] { QCoreApplication::exit(1); }, Qt::QueuedConnection);

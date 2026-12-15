@@ -1,5 +1,7 @@
 #include "appsettings.h"
 
+#include "crypto.h"
+
 AppSettings::AppSettings(const QString &file, QObject *parent)
     : QObject(parent)
     , m_settings(file, QSettings::IniFormat)
@@ -30,6 +32,18 @@ int AppSettings::theme() const { return qBound(0, get("appearance/theme", 0).toI
 void AppSettings::setTheme(int theme) { set("appearance/theme", qBound(0, theme, 2)); }
 int AppSettings::unlockMethod() const { return qBound(0, get("security/unlockMethod", 0).toInt(), 1); }
 void AppSettings::setUnlockMethod(int method) { set("security/unlockMethod", qBound(0, method, 1)); }
+
+QString AppSettings::syncDeviceId()
+{
+    QString id = get("sync/deviceId", QString()).toString();
+    if (QByteArray::fromHex(id.toLatin1()).size() != 16) {
+        id = QString::fromLatin1(Crypto::randomBytes(16).toHex());
+        set("sync/deviceId", id);
+    }
+    return id;
+}
+QString AppSettings::syncDeviceName() const { return get("sync/deviceName", QString()).toString(); }
+void AppSettings::setSyncDeviceName(const QString &name) { set("sync/deviceName", name.trimmed().left(40)); }
 
 int AppSettings::genLength() const
 {

@@ -2,8 +2,10 @@
 
 #include "csvio.h"
 #include "fileio.h"
+#include "googlemigration.h"
 #include "passwordtools.h"
 #include "secureclipboard.h"
+#include "totp.h"
 
 #include <QDate>
 #include <QFile>
@@ -14,6 +16,9 @@
 #include <QSet>
 #include <QUuid>
 #include <QtConcurrent>
+
+#include <algorithm>
+#include <cstring>
 
 namespace {
 
@@ -50,12 +55,17 @@ Entry sealEntry(PlainEntry &p, const SecureBuffer &sessionKey, const SecureBuffe
     {
         const SecureBuffer password = Crypto::utf8(p.password);
         e.sealedPassword = Crypto::seal(sessionKey, password.data(), password.size());
-        if (!password.isEmpty())
+        e.hasPassword = !password.isEmpty();
+        if (e.hasPassword)
             e.passwordPrint = Crypto::fingerprint(printKey, rawView(password));
     }
     if (!p.notes.isEmpty()) {
         const SecureBuffer notes = Crypto::utf8(p.notes);
         e.sealedNotes = Crypto::seal(sessionKey, notes.data(), notes.size());
+    }
+    if (!p.totp.isEmpty()) {
+        const SecureBuffer totp = Crypto::utf8(p.totp);
+        e.sealedTotp = Crypto::seal(sessionKey, totp.data(), totp.size());
     }
     e.strength = PasswordTools::evaluate(p.password).score;
     e.updateSearchKey();
@@ -63,9 +73,41 @@ Entry sealEntry(PlainEntry &p, const SecureBuffer &sessionKey, const SecureBuffe
     return e;
 }
 
-// JSON payload -> entries sealed with the session key.
+// Letters and digits only, folded: "Git Hub" and "github" compare equal.
+QString compact(const QString &text)
+{
+    QString out;
+    for (const QChar c : foldForSearch(text)) {
+        if (c.isLetterOrNumber())
+            out.append(c);
+    }
+    return out;
+}
+
+// The issuer of an authenticator account names the service of the entry, or its web site.
+bool serviceMatches(const Entry &e, const QString &issuer)
+{
+    const QString i = compact(issuer);
+    if (i.isEmpty())
+        return false;
+    const QString s = compact(e.service);
+    if (!s.isEmpty() && (s == i || (s.size() >= 3 && i.contains(s)) || (i.size() >= 3 && s.contains(i))))
+        return true;
+    const QString host = compact(QUrl::fromUserInput(e.url).host());
+    return i.size() >= 3 && host.contains(i);
+}
+
+QString entryLabel(const Entry &e)
+{
+    return QStringLiteral("%1 (%2)").arg(e.service, e.identifier);
+}
+
+constexpr qint64 TombstoneDays = 400;   // a device away longer may bring a deleted entry back
+
+// JSON payload -> entries sealed with the session key. root receives the whole payload object
+// (tombstones and sync group of a vault).
 bool decodeEntries(const SecureBuffer &json, const SecureBuffer &sessionKey, const SecureBuffer &printKey,
-                   QVector<Entry> *entries, QDateTime *created)
+                   QVector<Entry> *entries, QDateTime *created, QJsonObject *rootOut = nullptr)
 {
     QJsonParseError parseError;
     const QJsonDocument doc = QJsonDocument::fromJson(rawView(json), &parseError);
@@ -84,7 +126,32 @@ bool decodeEntries(const SecureBuffer &json, const SecureBuffer &sessionKey, con
         PlainEntry plain = PlainEntry::fromJson(value.toObject());
         entries->append(sealEntry(plain, sessionKey, printKey));
     }
+    if (rootOut) {
+        QJsonObject extra;
+        extra.insert(QStringLiteral("tombstones"), root.value(QStringLiteral("tombstones")));
+        extra.insert(QStringLiteral("sync"), root.value(QStringLiteral("sync")));
+        *rootOut = extra;
+    }
     return true;
+}
+
+qint64 msOf(const QDateTime &date)
+{
+    return date.isValid() ? date.toMSecsSinceEpoch() : 0;
+}
+
+// Digest of an entry for the sync: keyed BLAKE2b of its canonical JSON (QJsonObject sorts keys).
+QByteArray entryDigest(const PlainEntry &p, const SecureBuffer &key)
+{
+    QByteArray json = QJsonDocument(p.toJson()).toJson(QJsonDocument::Compact);
+    const QByteArray digest = Crypto::fingerprint(key, json);
+    Crypto::wipe(json);
+    return digest;
+}
+
+QByteArray tombstoneDigest(const QString &id, const SecureBuffer &key)
+{
+    return Crypto::fingerprint(key, QByteArrayLiteral("tombstone\x1f") + id.toUtf8());
 }
 
 } // namespace
@@ -100,6 +167,7 @@ struct Vault::OpenResult
     SecureBuffer printKey;
     QVector<Entry> entries;
     QDateTime created;
+    QJsonObject extra;      // tombstones and sync group of a vault
     QByteArray fileBytes;   // export: the file to write
 };
 
@@ -258,7 +326,7 @@ void Vault::unlock(const QString &masterPassword)
                 return r;
             r->sessionKey = Crypto::randomKey();
             r->printKey = Crypto::randomKey();
-            if (!decodeEntries(json, r->sessionKey, r->printKey, &r->entries, &r->created))
+            if (!decodeEntries(json, r->sessionKey, r->printKey, &r->entries, &r->created, &r->extra))
                 r->error = VaultFile::Error::Corrupted;
             return r;
         },
@@ -302,7 +370,7 @@ void Vault::unlockWithKey(const Crypto::SecureBuffer &dataKey, std::function<voi
             r->dataKey = key->clone();
             r->sessionKey = Crypto::randomKey();
             r->printKey = Crypto::randomKey();
-            if (!decodeEntries(json, r->sessionKey, r->printKey, &r->entries, &r->created))
+            if (!decodeEntries(json, r->sessionKey, r->printKey, &r->entries, &r->created, &r->extra))
                 r->error = VaultFile::Error::Corrupted;
             return r;
         },
@@ -329,6 +397,8 @@ void Vault::adopt(OpenResult &r)
     m_printKey = std::move(r.printKey);
     m_createdAt = r.created.isValid() ? r.created : QDateTime::currentDateTimeUtc();
     m_model.reset(std::move(r.entries));
+    readSyncData(r.extra);
+    r.extra = QJsonObject();
     setUnlocked(true);
     emit unlockFinished(true, {});
 }
@@ -350,6 +420,7 @@ void Vault::startRetryDelay()
 
 void Vault::lock()
 {
+    clearMigration();
     ++m_generation;
     m_pending.clear();
     m_pendingDuplicates = 0;
@@ -359,6 +430,10 @@ void Vault::lock()
     m_dataKey.clear();
     m_sessionKey.clear();
     m_printKey.clear();
+    m_tombstones.clear();
+    m_syncKey.clear();
+    m_syncPeers.clear();
+    m_syncAuto = true;
     m_header = VaultFile::Header();
     m_filter.setSearch(QString());
     m_filter.setMode(0);
@@ -441,6 +516,7 @@ PlainEntry Vault::toPlain(const Entry &e) const
     p.url = e.url;
     p.password = unsealText(m_sessionKey, e.sealedPassword);
     p.notes = unsealText(m_sessionKey, e.sealedNotes);
+    p.totp = unsealText(m_sessionKey, e.sealedTotp);
     p.created = e.created;
     p.modified = e.modified;
     return p;
@@ -451,7 +527,7 @@ Entry Vault::seal(PlainEntry &plain) const
     return sealEntry(plain, m_sessionKey, m_printKey);
 }
 
-QByteArray Vault::serialize(const QVector<Entry> &entries) const
+QByteArray Vault::serialize(const QVector<Entry> &entries, bool withSync) const
 {
     QJsonArray array;
     for (const Entry &e : entries) {
@@ -465,10 +541,85 @@ QByteArray Vault::serialize(const QVector<Entry> &entries) const
     root.insert(QStringLiteral("created"), m_createdAt.toUTC().toString(Qt::ISODateWithMs));
     root.insert(QStringLiteral("saved"), QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
     root.insert(QStringLiteral("entries"), array);
+    if (withSync) {
+        if (!m_tombstones.isEmpty()) {
+            QJsonArray tombstones;
+            for (auto it = m_tombstones.cbegin(); it != m_tombstones.cend(); ++it) {
+                tombstones.append(QJsonObject{{QStringLiteral("id"), it.key()},
+                                              {QStringLiteral("deleted"), it.value().toUTC().toString(Qt::ISODateWithMs)}});
+            }
+            root.insert(QStringLiteral("tombstones"), tombstones);
+        }
+        if (!m_syncKey.isEmpty()) {
+            QJsonArray peers;
+            for (const SyncPeer &peer : m_syncPeers) {
+                QJsonObject o{{QStringLiteral("device"), peer.device}, {QStringLiteral("name"), peer.name}};
+                if (peer.lastSync.isValid())
+                    o.insert(QStringLiteral("lastSync"), peer.lastSync.toUTC().toString(Qt::ISODateWithMs));
+                if (!peer.address.isEmpty()) {
+                    o.insert(QStringLiteral("address"), peer.address);
+                    o.insert(QStringLiteral("port"), int(peer.port));
+                }
+                peers.append(o);
+            }
+            const QByteArray key(reinterpret_cast<const char *>(m_syncKey.data()), qsizetype(m_syncKey.size()));
+            root.insert(QStringLiteral("sync"), QJsonObject{
+                {QStringLiteral("group"), QString::fromLatin1(key.toBase64())},
+                {QStringLiteral("auto"), m_syncAuto},
+                {QStringLiteral("peers"), peers},
+            });
+        }
+    }
     return QJsonDocument(root).toJson(QJsonDocument::Compact);
 }
 
-bool Vault::save(QString *error)
+void Vault::readSyncData(const QJsonObject &root)
+{
+    m_tombstones.clear();
+    const qint64 oldest = QDateTime::currentMSecsSinceEpoch() - TombstoneDays * 24 * 3600 * 1000;
+    for (const QJsonValue &value : root.value(QStringLiteral("tombstones")).toArray()) {
+        const QJsonObject o = value.toObject();
+        const QString id = o.value(QStringLiteral("id")).toString();
+        const QDateTime deleted = QDateTime::fromString(o.value(QStringLiteral("deleted")).toString(), Qt::ISODateWithMs);
+        if (!id.isEmpty() && deleted.isValid() && deleted.toMSecsSinceEpoch() >= oldest)
+            m_tombstones.insert(id, deleted);
+    }
+    m_syncKey.clear();
+    m_syncPeers.clear();
+    m_syncAuto = true;
+    const QJsonObject sync = root.value(QStringLiteral("sync")).toObject();
+    QByteArray key = QByteArray::fromBase64(sync.value(QStringLiteral("group")).toString().toLatin1());
+    if (key.size() == Crypto::KeySize) {
+        m_syncKey = SecureBuffer(key.constData(), std::size_t(key.size()));
+        m_syncAuto = sync.value(QStringLiteral("auto")).toBool(true);
+        for (const QJsonValue &value : sync.value(QStringLiteral("peers")).toArray()) {
+            const QJsonObject o = value.toObject();
+            SyncPeer peer;
+            peer.device = o.value(QStringLiteral("device")).toString();
+            peer.name = o.value(QStringLiteral("name")).toString();
+            peer.lastSync = QDateTime::fromString(o.value(QStringLiteral("lastSync")).toString(), Qt::ISODateWithMs);
+            peer.address = o.value(QStringLiteral("address")).toString();
+            peer.port = quint16(o.value(QStringLiteral("port")).toInt());
+            if (!peer.device.isEmpty())
+                m_syncPeers.append(peer);
+        }
+    }
+    Crypto::wipe(key);
+    emit syncConfigChanged();
+}
+
+void Vault::addTombstone(const QString &id)
+{
+    m_tombstones.insert(id, QDateTime::currentDateTimeUtc());
+}
+
+void Vault::reviveImported(Entry &entry)
+{
+    if (m_tombstones.remove(entry.id) > 0)
+        entry.modified = QDateTime::currentDateTimeUtc();
+}
+
+bool Vault::save(QString *error, bool content)
 {
     if (m_dataKey.isEmpty()) {
         *error = QStringLiteral("Le coffre est verrouillé.");
@@ -477,7 +628,11 @@ bool Vault::save(QString *error)
     QByteArray json = serialize(m_model.entries());
     const QByteArray file = VaultFile::encode(m_header, m_dataKey, json);
     Crypto::wipe(json);
-    return FileIO::writeLocalAtomic(m_path, file, error);
+    if (!FileIO::writeLocalAtomic(m_path, file, error))
+        return false;
+    if (content)
+        emit contentChanged();
+    return true;
 }
 
 // --- Entries -------------------------------------------------------------------------------------
@@ -498,6 +653,8 @@ QVariantMap Vault::entry(const QString &id) const
         {QStringLiteral("identifierType"), identifierTypeName(e->identifierType)},
         {QStringLiteral("url"), e->url},
         {QStringLiteral("hasNotes"), e->hasNotes()},
+        {QStringLiteral("hasTotp"), e->hasTotp()},
+        {QStringLiteral("hasPassword"), e->hasPassword},
         {QStringLiteral("strength"), e->strength},
         {QStringLiteral("strengthLabel"), PasswordTools::scoreLabel(e->strength)},
         {QStringLiteral("reused"), m_model.isReused(*e)},
@@ -518,6 +675,77 @@ QString Vault::notes(const QString &id) const
     return e ? unsealText(m_sessionKey, e->sealedNotes) : QString();
 }
 
+QString Vault::totpKey(const QString &id) const
+{
+    const Entry *e = m_model.find(id);
+    if (!e || !e->hasTotp())
+        return {};
+    QString uri = unsealText(m_sessionKey, e->sealedTotp);
+    Totp::Params p;
+    if (!Totp::parse(uri, &p))
+        return uri;     // shown as it is, so that it can be corrected
+    Crypto::wipe(uri);
+    QString form = Totp::editableForm(p);
+    p.wipe();
+    return form;
+}
+
+QVariantMap Vault::codeMap(const QString &totpText) const
+{
+    Totp::Params p;
+    QString error;
+    if (!Totp::parse(totpText, &p, &error))
+        return {{QStringLiteral("ok"), false}, {QStringLiteral("error"), error}};
+    const qint64 now = m_clock ? m_clock() : QDateTime::currentSecsSinceEpoch();
+    const QString code = Totp::code(p, now);
+    QVariantMap map{
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("code"), code},
+        {QStringLiteral("display"), Totp::grouped(code)},
+        {QStringLiteral("period"), p.period},
+        {QStringLiteral("remaining"), Totp::remaining(p, now)},
+        {QStringLiteral("counter"), double(Totp::counter(p, now))},
+        {QStringLiteral("steam"), p.steam},
+        {QStringLiteral("issuer"), p.issuer},
+        {QStringLiteral("account"), p.account},
+    };
+    p.wipe();
+    return map;
+}
+
+QVariantMap Vault::totp(const QString &id) const
+{
+    const Entry *e = m_model.find(id);
+    if (!e || !e->hasTotp())
+        return {{QStringLiteral("ok"), false}};
+    QString uri = unsealText(m_sessionKey, e->sealedTotp);
+    QVariantMap map = codeMap(uri);
+    Crypto::wipe(uri);
+    map.remove(QStringLiteral("issuer"));
+    map.remove(QStringLiteral("account"));
+    return map;
+}
+
+QVariantMap Vault::checkTotp(const QString &text) const
+{
+    if (text.trimmed().isEmpty())
+        return {{QStringLiteral("empty"), true}, {QStringLiteral("ok"), false}};
+    QVariantMap map = codeMap(text);
+    map.insert(QStringLiteral("empty"), false);
+    return map;
+}
+
+bool Vault::copyTotp(const QString &id)
+{
+    const QVariantMap map = totp(id);
+    if (!map.value(QStringLiteral("ok")).toBool() || !m_clipboard)
+        return false;
+    QString code = map.value(QStringLiteral("code")).toString();
+    m_clipboard->copy(code, true);
+    Crypto::wipe(code);
+    return true;
+}
+
 QVariantMap Vault::saveEntry(const QVariantMap &data)
 {
     auto fail = [](const QString &message) {
@@ -534,6 +762,7 @@ QVariantMap Vault::saveEntry(const QVariantMap &data)
     p.password = data.value(QStringLiteral("password")).toString();
     p.url = data.value(QStringLiteral("url")).toString().trimmed();
     p.notes = data.value(QStringLiteral("notes")).toString();
+    QString totpText = data.value(QStringLiteral("totp")).toString().trimmed();
 
     QString problem;
     if (p.service.isEmpty())
@@ -543,8 +772,16 @@ QVariantMap Vault::saveEntry(const QVariantMap &data)
                                                              : QStringLiteral("Indiquez le pseudo.");
     else if (p.identifierType == IdentifierType::Email && !looksLikeEmail(p.identifier))
         problem = QStringLiteral("L'adresse mail n'est pas valide.");
-    else if (p.password.isEmpty())
-        problem = QStringLiteral("Indiquez le mot de passe.");
+    // An entry may hold a two-factor key alone, as in an authenticator application.
+    else if (p.password.isEmpty() && totpText.isEmpty())
+        problem = QStringLiteral("Indiquez le mot de passe (ou une clé de double authentification).");
+    else if (!totpText.isEmpty()) {
+        QString error;
+        p.totp = Totp::canonical(totpText, p.service, p.identifier, &error);
+        if (p.totp.isEmpty())
+            problem = QStringLiteral("Clé de double authentification : %1").arg(error);
+    }
+    Crypto::wipe(totpText);
     if (!problem.isEmpty()) {
         p.wipe();
         return fail(problem);
@@ -582,10 +819,13 @@ bool Vault::deleteEntry(const QString &id)
     if (!m_unlocked || row < 0)
         return false;
     const QVector<Entry> before = m_model.entries();
+    const QHash<QString, QDateTime> tombstonesBefore = m_tombstones;
     m_model.remove(row);
+    addTombstone(id);
     QString error;
     if (!save(&error)) {
         m_model.reset(before);
+        m_tombstones = tombstonesBefore;
         emit saveFailed(error);
         return false;
     }
@@ -629,7 +869,7 @@ void Vault::exportBackup(const QUrl &file, const QString &backupPassword)
 {
     if (m_busy || !m_unlocked)
         return;
-    QByteArray plainJson = serialize(m_model.entries());
+    QByteArray plainJson = serialize(m_model.entries(), false);
     auto json = std::make_shared<SecureBuffer>(plainJson.constData(), std::size_t(plainJson.size()));
     Crypto::wipe(plainJson);
     auto password = std::make_shared<SecureBuffer>(Crypto::utf8(backupPassword));
@@ -758,6 +998,11 @@ void Vault::readCsv(const QUrl &file)
     QString message = QStringLiteral("Format reconnu : %1.").arg(result.format);
     if (result.skipped > 0)
         message += QStringLiteral(" %1 ligne(s) sans identifiant ni mot de passe ignorée(s).").arg(result.skipped);
+    if (result.totpImported > 0)
+        message += QStringLiteral(" %1 clé(s) de double authentification.").arg(result.totpImported);
+    if (result.totpRejected > 0)
+        message += QStringLiteral(" %1 clé(s) de double authentification non reconnue(s), recopiée(s) dans les notes.")
+                       .arg(result.totpRejected);
     emit importReady(true, message);
 }
 
@@ -767,6 +1012,7 @@ QVariantMap Vault::applyImport(int mode)
     if (m_unlocked && !m_pending.isEmpty()) {
         const QVector<Entry> before = m_model.entries();
         QVector<Entry> entries = before;
+        const QHash<QString, QDateTime> tombstonesBefore = m_tombstones;
         QHash<QString, int> byKey;
         QSet<QString> ids;
         for (int i = 0; i < entries.size(); ++i) {
@@ -791,6 +1037,7 @@ QVariantMap Vault::applyImport(int mode)
             }
             if (ids.contains(e.id))
                 e.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            reviveImported(e);
             ids.insert(e.id);
             byKey.insert(key, int(entries.size()));
             entries.append(e);
@@ -800,6 +1047,7 @@ QVariantMap Vault::applyImport(int mode)
         QString error;
         if (!save(&error)) {
             m_model.reset(before);
+            m_tombstones = tombstonesBefore;
             emit saveFailed(error);
             added = replaced = 0;
             skipped = int(m_pending.size());
@@ -814,4 +1062,514 @@ void Vault::cancelImport()
     m_pending.clear();
     m_pendingDuplicates = 0;
     emit pendingImportChanged();
+}
+
+// --- Google Authenticator export -------------------------------------------------------------------
+
+QByteArray Vault::keyPrint(const QString &totpText) const
+{
+    Totp::Params params;
+    if (m_printKey.isEmpty() || !Totp::parse(totpText, &params))
+        return {};
+    QByteArray tagged = QByteArrayLiteral("totp\x1f") + params.secret;
+    params.wipe();
+    const QByteArray print = Crypto::fingerprint(m_printKey, tagged);
+    Crypto::wipe(tagged);
+    return print;
+}
+
+QHash<QByteArray, QString> Vault::entryKeyPrints() const
+{
+    QHash<QByteArray, QString> prints;
+    for (const Entry &e : m_model.entries()) {
+        if (!e.hasTotp())
+            continue;
+        QString uri = unsealText(m_sessionKey, e.sealedTotp);
+        const QByteArray print = keyPrint(uri);
+        Crypto::wipe(uri);
+        if (!print.isEmpty() && !prints.contains(print))
+            prints.insert(print, e.id);
+    }
+    return prints;
+}
+
+Vault::MigrationMatch Vault::matchMigration(const MigrationAccount &account,
+                                            const QHash<QByteArray, QString> &keyPrints) const
+{
+    if (!account.problem.isEmpty())
+        return {QStringLiteral("unsupported"), {}, {}};
+    // The same key is already in an entry, whatever its name.
+    const QString sameId = keyPrints.value(account.secretPrint);
+    if (!sameId.isEmpty()) {
+        const Entry *e = m_model.find(sameId);
+        return {QStringLiteral("same"), sameId, e ? entryLabel(*e) : QString()};
+    }
+    // The same account: identifier, and service or site named like the issuer. Without issuer,
+    // only an identifier found once.
+    const QString who = foldForSearch(account.account.trimmed());
+    const Entry *found = nullptr;
+    int count = 0;
+    if (!who.isEmpty()) {
+        for (const Entry &e : m_model.entries()) {
+            if (foldForSearch(e.identifier.trimmed()) != who)
+                continue;
+            if (!account.issuer.isEmpty() && !serviceMatches(e, account.issuer))
+                continue;
+            ++count;
+            if (!found || (found->hasTotp() && !e.hasTotp()))
+                found = &e;
+        }
+    }
+    if (found && (!account.issuer.isEmpty() || count == 1))
+        return {found->hasTotp() ? QStringLiteral("replace") : QStringLiteral("attach"), found->id, entryLabel(*found)};
+    return {QStringLiteral("new"), {}, {}};
+}
+
+bool Vault::migrationSelected(const MigrationAccount &account, const MigrationMatch &match)
+{
+    if (match.status == QLatin1String("unsupported") || match.status == QLatin1String("same"))
+        return false;
+    if (account.choice >= 0)
+        return account.choice == 1;
+    // Replacing another key is never done unless asked.
+    return match.status != QLatin1String("replace");
+}
+
+void Vault::refreshMigration()
+{
+    const QHash<QByteArray, QString> prints = entryKeyPrints();
+    QVariantList view;
+    int selected = 0;
+    for (int i = 0; i < m_migration.size(); ++i) {
+        const MigrationAccount &a = m_migration.at(i);
+        const MigrationMatch match = matchMigration(a, prints);
+        const bool isSelected = migrationSelected(a, match);
+        if (isSelected)
+            ++selected;
+        view.append(QVariantMap{
+            {QStringLiteral("index"), i},
+            {QStringLiteral("issuer"), a.issuer},
+            {QStringLiteral("account"), a.account},
+            {QStringLiteral("status"), match.status},
+            {QStringLiteral("target"), match.target},
+            {QStringLiteral("problem"), a.problem},
+            {QStringLiteral("selected"), isSelected},
+            {QStringLiteral("selectable"), match.status != QLatin1String("unsupported")
+                                               && match.status != QLatin1String("same")},
+        });
+    }
+    m_migrationView = view;
+    m_migrationSelectedCount = selected;
+    emit migrationChanged();
+}
+
+QVariantList Vault::migrationAccounts() const
+{
+    return m_migrationView;
+}
+
+int Vault::migrationSelectedCount() const
+{
+    return m_migrationSelectedCount;
+}
+
+QVariantMap Vault::migrationProgress() const
+{
+    if (m_migrationSize <= 0)
+        return {{QStringLiteral("size"), 0}, {QStringLiteral("read"), 0}, {QStringLiteral("missing"), QString()}};
+    QStringList missing;
+    for (int i = 0; i < m_migrationSize; ++i) {
+        if (!m_migrationRead.contains(i))
+            missing.append(QString::number(i + 1));
+    }
+    return {
+        {QStringLiteral("size"), m_migrationSize},
+        {QStringLiteral("read"), int(m_migrationRead.size())},
+        {QStringLiteral("missing"), missing.join(QStringLiteral(", "))},
+    };
+}
+
+QVariantMap Vault::addMigration(const QString &text)
+{
+    auto fail = [](const QString &message) {
+        return QVariantMap{{QStringLiteral("ok"), false}, {QStringLiteral("error"), message}};
+    };
+    if (!m_unlocked)
+        return fail(QStringLiteral("Le coffre est verrouillé."));
+    GoogleMigration::Batch batch;
+    QString error;
+    if (!GoogleMigration::parse(text, &batch, &error))
+        return fail(error);
+
+    int added = 0, already = 0;
+    for (GoogleMigration::Account &a : batch.accounts) {
+        MigrationAccount m;
+        m.issuer = a.params.issuer;
+        m.account = a.params.account;
+        m.problem = a.problem;
+        if (a.usable()) {
+            QString uri = Totp::toUri(a.params);
+            const SecureBuffer bytes = Crypto::utf8(uri);
+            m.print = Crypto::fingerprint(m_printKey, rawView(bytes));
+            m.secretPrint = keyPrint(uri);
+            m.sealedUri = Crypto::seal(m_sessionKey, bytes.data(), bytes.size());
+            Crypto::wipe(uri);
+        } else {
+            m.print = Crypto::fingerprint(m_printKey, (m.issuer + QLatin1Char('\x1f') + m.account
+                                                       + QLatin1Char('\x1f') + m.problem).toUtf8());
+        }
+        const bool known = std::any_of(m_migration.cbegin(), m_migration.cend(),
+                                       [&m](const MigrationAccount &other) { return other.print == m.print; });
+        if (known) {
+            ++already;
+            continue;
+        }
+        m_migration.append(m);
+        ++added;
+    }
+
+    if (batch.id != m_migrationId || m_migrationSize == 0) {
+        m_migrationId = batch.id;
+        m_migrationRead.clear();
+    }
+    m_migrationSize = qMax(batch.size, m_migrationSize);
+    if (!m_migrationRead.contains(batch.index))
+        m_migrationRead.append(batch.index);
+    const int index = batch.index + 1, size = batch.size;
+    batch.wipe();
+    refreshMigration();
+    return {
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("added"), added},
+        {QStringLiteral("already"), already},
+        {QStringLiteral("index"), index},
+        {QStringLiteral("size"), size},
+    };
+}
+
+void Vault::selectMigrationAccount(int index, bool selected)
+{
+    if (index < 0 || index >= m_migration.size())
+        return;
+    m_migration[index].choice = selected ? 1 : 0;
+    refreshMigration();
+}
+
+void Vault::clearMigration()
+{
+    const bool had = !m_migration.isEmpty() || m_migrationSize > 0;
+    m_migration.clear();
+    m_migrationId = -1;
+    m_migrationSize = 0;
+    m_migrationRead.clear();
+    m_migrationView.clear();
+    m_migrationSelectedCount = 0;
+    if (had)
+        emit migrationChanged();
+}
+
+QVariantMap Vault::applyMigration()
+{
+    auto fail = [](const QString &message) {
+        return QVariantMap{{QStringLiteral("ok"), false}, {QStringLiteral("error"), message}};
+    };
+    if (!m_unlocked)
+        return fail(QStringLiteral("Le coffre est verrouillé."));
+
+    const QVector<Entry> before = m_model.entries();
+    const QHash<QByteArray, QString> prints = entryKeyPrints();
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    QSet<QString> changedIds;
+    int attached = 0, replaced = 0, created = 0;
+    for (const MigrationAccount &a : std::as_const(m_migration)) {
+        const MigrationMatch match = matchMigration(a, prints);
+        if (!migrationSelected(a, match))
+            continue;
+        QString uri = unsealText(m_sessionKey, a.sealedUri);
+        if (uri.isEmpty())
+            continue;
+        if (match.status == QLatin1String("new")) {
+            PlainEntry p;
+            p.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            p.service = !a.issuer.isEmpty() ? a.issuer : a.account;
+            p.identifier = !a.account.isEmpty() ? a.account : a.issuer;
+            if (p.service.isEmpty())
+                p.service = QStringLiteral("Google Authenticator");
+            if (p.identifier.isEmpty())
+                p.identifier = QStringLiteral("compte");
+            p.identifierType = guessIdentifierType(p.identifier);
+            p.totp = uri;
+            p.created = now;
+            p.modified = now;
+            m_model.add(seal(p));
+            ++created;
+        } else {
+            // attach or replace; one key per entry, even if two accounts point to it.
+            const int row = m_model.indexOf(match.entryId);
+            if (row >= 0 && !changedIds.contains(match.entryId)) {
+                changedIds.insert(match.entryId);
+                PlainEntry p = toPlain(m_model.entries().at(row));
+                Crypto::wipe(p.totp);
+                p.totp = uri;
+                p.modified = now;
+                m_model.replace(row, seal(p));
+                ++(match.status == QLatin1String("replace") ? replaced : attached);
+            }
+        }
+        Crypto::wipe(uri);
+    }
+
+    if (attached + replaced + created > 0) {
+        QString error;
+        if (!save(&error)) {
+            m_model.reset(before);
+            emit saveFailed(error);
+            return fail(error);
+        }
+    }
+    clearMigration();
+    return {
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("attached"), attached},
+        {QStringLiteral("replaced"), replaced},
+        {QStringLiteral("created"), created},
+    };
+}
+
+QVariantMap Vault::keyFromMigration(const QString &text) const
+{
+    GoogleMigration::Batch batch;
+    QString error;
+    if (!GoogleMigration::parse(text, &batch, &error))
+        return {{QStringLiteral("ok"), false}, {QStringLiteral("error"), error}};
+    QVariantMap result;
+    int usable = 0;
+    QString problem;
+    for (const GoogleMigration::Account &a : std::as_const(batch.accounts)) {
+        if (!a.usable()) {
+            problem = a.problem;
+            continue;
+        }
+        if (++usable == 1)
+            result = {{QStringLiteral("ok"), true}, {QStringLiteral("text"), Totp::toUri(a.params)}};
+    }
+    const int total = int(batch.accounts.size());
+    batch.wipe();
+    if (usable == 1 && total == 1)
+        return result;
+    if (usable == 0 && total == 1)
+        return {{QStringLiteral("ok"), false}, {QStringLiteral("error"), problem}};
+    return {{QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Cet export de Google Authenticator contient %1 comptes : "
+                                                     "importez-les depuis les paramètres, « Importer depuis "
+                                                     "Google Authenticator ».").arg(total)}};
+}
+
+// --- Local network sync ----------------------------------------------------------------------------
+
+bool Vault::setSyncGroup(const Crypto::SecureBuffer &key, QString *error)
+{
+    if (!m_unlocked || key.size() != std::size_t(Crypto::KeySize)) {
+        *error = QStringLiteral("Le coffre est verrouillé.");
+        return false;
+    }
+    const bool sameGroup = m_syncKey.size() == key.size()
+                           && std::memcmp(m_syncKey.data(), key.data(), key.size()) == 0;
+    SecureBuffer previousKey = m_syncKey.clone();
+    const QVector<SyncPeer> previousPeers = m_syncPeers;
+    m_syncKey = key.clone();
+    if (!sameGroup)
+        m_syncPeers.clear();
+    if (!save(error, false)) {
+        m_syncKey = std::move(previousKey);
+        m_syncPeers = previousPeers;
+        return false;
+    }
+    emit syncConfigChanged();
+    return true;
+}
+
+bool Vault::leaveSyncGroup(QString *error)
+{
+    if (!m_unlocked) {
+        *error = QStringLiteral("Le coffre est verrouillé.");
+        return false;
+    }
+    SecureBuffer previousKey = std::move(m_syncKey);
+    const QVector<SyncPeer> previousPeers = m_syncPeers;
+    m_syncKey.clear();
+    m_syncPeers.clear();
+    if (!save(error, false)) {
+        m_syncKey = std::move(previousKey);
+        m_syncPeers = previousPeers;
+        return false;
+    }
+    emit syncConfigChanged();
+    return true;
+}
+
+bool Vault::setSyncAuto(bool on, QString *error)
+{
+    if (m_syncAuto == on)
+        return true;
+    m_syncAuto = on;
+    if (!save(error, false)) {
+        m_syncAuto = !on;
+        return false;
+    }
+    emit syncConfigChanged();
+    return true;
+}
+
+bool Vault::rememberSyncPeer(const SyncPeer &peer, QString *error)
+{
+    if (!m_unlocked || m_syncKey.isEmpty() || peer.device.isEmpty()) {
+        *error = QStringLiteral("Le coffre est verrouillé.");
+        return false;
+    }
+    const QVector<SyncPeer> previous = m_syncPeers;
+    auto it = std::find_if(m_syncPeers.begin(), m_syncPeers.end(),
+                           [&peer](const SyncPeer &p) { return p.device == peer.device; });
+    if (it == m_syncPeers.end()) {
+        m_syncPeers.append(peer);
+    } else {
+        SyncPeer merged = peer;
+        if (merged.name.isEmpty())
+            merged.name = it->name;
+        if (!merged.lastSync.isValid())
+            merged.lastSync = it->lastSync;
+        if (merged.address.isEmpty()) {
+            merged.address = it->address;
+            merged.port = it->port;
+        }
+        *it = merged;
+    }
+    if (!save(error, false)) {
+        m_syncPeers = previous;
+        return false;
+    }
+    emit syncConfigChanged();
+    return true;
+}
+
+bool Vault::forgetSyncPeer(const QString &device, QString *error)
+{
+    const QVector<SyncPeer> previous = m_syncPeers;
+    m_syncPeers.erase(std::remove_if(m_syncPeers.begin(), m_syncPeers.end(),
+                                     [&device](const SyncPeer &p) { return p.device == device; }),
+                      m_syncPeers.end());
+    if (m_syncPeers.size() == previous.size())
+        return true;
+    if (!save(error, false)) {
+        m_syncPeers = previous;
+        return false;
+    }
+    emit syncConfigChanged();
+    return true;
+}
+
+QVector<SyncMerge::Record> Vault::syncRecords(const Crypto::SecureBuffer &digestKey) const
+{
+    QVector<SyncMerge::Record> records;
+    records.reserve(m_model.rowCount() + m_tombstones.size());
+    for (const Entry &e : m_model.entries()) {
+        PlainEntry p = toPlain(e);
+        records.append({e.id, msOf(p.modified), false, entryDigest(p, digestKey)});
+        p.wipe();
+    }
+    for (auto it = m_tombstones.cbegin(); it != m_tombstones.cend(); ++it)
+        records.append({it.key(), msOf(it.value()), true, tombstoneDigest(it.key(), digestKey)});
+    return records;
+}
+
+QByteArray Vault::syncExport(const QStringList &ids) const
+{
+    QJsonArray entries, tombstones;
+    for (const QString &id : ids) {
+        if (const Entry *e = m_model.find(id)) {
+            PlainEntry p = toPlain(*e);
+            entries.append(p.toJson());
+            p.wipe();
+        } else if (m_tombstones.contains(id)) {
+            tombstones.append(QJsonObject{{QStringLiteral("id"), id},
+                                          {QStringLiteral("deleted"), m_tombstones.value(id).toUTC().toString(Qt::ISODateWithMs)}});
+        }
+    }
+    return QJsonDocument(QJsonObject{{QStringLiteral("entries"), entries}, {QStringLiteral("tombstones"), tombstones}})
+        .toJson(QJsonDocument::Compact);
+}
+
+int Vault::syncApply(const QByteArray &json, const Crypto::SecureBuffer &digestKey, QString *error)
+{
+    if (!m_unlocked) {
+        *error = QStringLiteral("Le coffre est verrouillé.");
+        return -1;
+    }
+    const QJsonObject root = QJsonDocument::fromJson(json).object();
+    // The local record of an id, to compare with what the peer sent.
+    auto localRecord = [&](const QString &id, SyncMerge::Record *record) {
+        if (const Entry *e = m_model.find(id)) {
+            PlainEntry p = toPlain(*e);
+            *record = {id, msOf(p.modified), false, entryDigest(p, digestKey)};
+            p.wipe();
+            return true;
+        }
+        if (m_tombstones.contains(id)) {
+            *record = {id, msOf(m_tombstones.value(id)), true, tombstoneDigest(id, digestKey)};
+            return true;
+        }
+        return false;
+    };
+
+    const QVector<Entry> before = m_model.entries();
+    const QHash<QString, QDateTime> tombstonesBefore = m_tombstones;
+    int changed = 0;
+    for (const QJsonValue &value : root.value(QStringLiteral("entries")).toArray()) {
+        PlainEntry p = PlainEntry::fromJson(value.toObject());
+        if (p.id != value.toObject().value(QStringLiteral("id")).toString()) {
+            p.wipe();     // an id this version cannot read: never invent one for a synced entry
+            continue;
+        }
+        const SyncMerge::Record remote{p.id, msOf(p.modified), false, entryDigest(p, digestKey)};
+        SyncMerge::Record local;
+        if (localRecord(p.id, &local) && SyncMerge::compare(remote, local) <= 0) {
+            p.wipe();
+            continue;
+        }
+        m_tombstones.remove(p.id);
+        const int row = m_model.indexOf(p.id);
+        Entry sealed = seal(p);
+        if (row >= 0)
+            m_model.replace(row, sealed);
+        else
+            m_model.add(sealed);
+        ++changed;
+    }
+    for (const QJsonValue &value : root.value(QStringLiteral("tombstones")).toArray()) {
+        const QJsonObject o = value.toObject();
+        const QString id = o.value(QStringLiteral("id")).toString();
+        const QDateTime deleted = QDateTime::fromString(o.value(QStringLiteral("deleted")).toString(), Qt::ISODateWithMs);
+        if (id.isEmpty() || !deleted.isValid())
+            continue;
+        const SyncMerge::Record remote{id, msOf(deleted), true, tombstoneDigest(id, digestKey)};
+        SyncMerge::Record local;
+        const bool known = localRecord(id, &local);
+        if (known && SyncMerge::compare(remote, local) <= 0)
+            continue;
+        const int row = m_model.indexOf(id);
+        if (row >= 0) {
+            m_model.remove(row);
+            ++changed;
+        }
+        m_tombstones.insert(id, deleted.toUTC());
+    }
+    if (m_tombstones == tombstonesBefore && changed == 0)
+        return 0;
+    if (!save(error)) {
+        m_model.reset(before);
+        m_tombstones = tombstonesBefore;
+        emit saveFailed(*error);
+        return -1;
+    }
+    return changed;
 }

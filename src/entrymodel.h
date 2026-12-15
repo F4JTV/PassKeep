@@ -24,6 +24,8 @@ public:
         IdentifierTypeRole,
         UrlRole,
         HasNotesRole,
+        HasTotpRole,
+        HasPasswordRole,
         StrengthRole,
         ReusedRole,
         ModifiedRole,
@@ -51,6 +53,7 @@ public:
 
     int weakCount() const { return m_weak; }
     int reusedCount() const { return m_reused; }
+    int totpCount() const { return m_totp; }
     bool isReused(const Entry &entry) const;
 
 signals:
@@ -63,6 +66,7 @@ private:
     QHash<QByteArray, int> m_printCounts;
     int m_weak = 0;
     int m_reused = 0;
+    int m_totp = 0;
 };
 
 class EntryFilterModel : public QSortFilterProxyModel

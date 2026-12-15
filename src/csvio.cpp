@@ -1,5 +1,8 @@
 #include "csvio.h"
 
+#include "crypto.h"
+#include "totp.h"
+
 #include <QDateTime>
 #include <QHash>
 #include <QStringDecoder>
@@ -104,7 +107,7 @@ QString escape(const QString &field, QChar delimiter)
 
 namespace {
 
-enum Column { Service, Url, Username, Password, Notes, Type, Created, Modified };
+enum Column { Service, Url, Username, Password, Notes, TotpKey, Type, Created, Modified };
 
 QString normaliseHeader(const QString &name)
 {
@@ -159,6 +162,18 @@ const QHash<QString, Column> &knownHeaders()
         {QStringLiteral("comment"), Notes},
         {QStringLiteral("comments"), Notes},
         {QStringLiteral("remarques"), Notes},
+        {QStringLiteral("totp"), TotpKey},
+        {QStringLiteral("login_totp"), TotpKey},
+        {QStringLiteral("otp"), TotpKey},
+        {QStringLiteral("otpauth"), TotpKey},
+        {QStringLiteral("otp_auth"), TotpKey},
+        {QStringLiteral("otpsecret"), TotpKey},
+        {QStringLiteral("otp_secret"), TotpKey},
+        {QStringLiteral("otpurl"), TotpKey},
+        {QStringLiteral("otp_url"), TotpKey},
+        {QStringLiteral("one_time_password"), TotpKey},
+        {QStringLiteral("2fa"), TotpKey},
+        {QStringLiteral("double_authentification"), TotpKey},
         {QStringLiteral("type"), Type},
         {QStringLiteral("created"), Created},
         {QStringLiteral("modified"), Modified},
@@ -272,6 +287,20 @@ ImportResult importEntries(const QByteArray &data)
         if (e.service.isEmpty())
             e.service = e.url.isEmpty() ? e.identifier : serviceFromUrl(e.url);
         e.notes = cell(row, Notes);
+        QString totp = cell(row, TotpKey).trimmed();
+        if (!totp.isEmpty()) {
+            e.totp = Totp::canonical(totp, e.service, e.identifier);
+            // Kept in the notes when it is not a key Passkeep can use, so that nothing is lost.
+            if (e.totp.isEmpty()) {
+                if (!e.notes.isEmpty())
+                    e.notes += QLatin1Char('\n');
+                e.notes += QStringLiteral("Clé de double authentification non reconnue : %1").arg(totp);
+                ++result.totpRejected;
+            } else {
+                ++result.totpImported;
+            }
+            Crypto::wipe(totp);
+        }
         e.identifierType = guessIdentifierType(e.identifier);
         e.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         e.created = QDateTime::fromString(cell(row, Created), Qt::ISODateWithMs);
@@ -289,10 +318,11 @@ ImportResult importEntries(const QByteArray &data)
 
 QByteArray exportEntries(const QVector<PlainEntry> &entries)
 {
-    QString out = QStringLiteral("name,url,username,password,notes\r\n");
+    QString out = QStringLiteral("name,url,username,password,notes,totp\r\n");
     for (const PlainEntry &e : entries) {
         out += escape(e.service) + QLatin1Char(',') + escape(e.url) + QLatin1Char(',') + escape(e.identifier)
-               + QLatin1Char(',') + escape(e.password) + QLatin1Char(',') + escape(e.notes) + QStringLiteral("\r\n");
+               + QLatin1Char(',') + escape(e.password) + QLatin1Char(',') + escape(e.notes) + QLatin1Char(',')
+               + escape(e.totp) + QStringLiteral("\r\n");
     }
     QByteArray bytes = out.toUtf8();
     out.fill(QLatin1Char(' '));

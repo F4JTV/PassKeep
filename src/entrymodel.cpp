@@ -31,6 +31,10 @@ QVariant EntryListModel::data(const QModelIndex &index, int role) const
         return e.url;
     case HasNotesRole:
         return e.hasNotes();
+    case HasTotpRole:
+        return e.hasTotp();
+    case HasPasswordRole:
+        return e.hasPassword;
     case StrengthRole:
         return e.strength;
     case ReusedRole:
@@ -62,6 +66,8 @@ QHash<int, QByteArray> EntryListModel::roleNames() const
         {IdentifierTypeRole, "identifierType"},
         {UrlRole, "url"},
         {HasNotesRole, "hasNotes"},
+        {HasTotpRole, "hasTotp"},
+        {HasPasswordRole, "hasPassword"},
         {StrengthRole, "strength"},
         {ReusedRole, "reused"},
         {ModifiedRole, "modified"},
@@ -151,18 +157,21 @@ void EntryListModel::updateAudit()
     }
     const bool reuseChanged = counts != m_printCounts;
     m_printCounts = counts;
-    int weak = 0, reused = 0;
+    int weak = 0, reused = 0, totp = 0;
     for (const Entry &e : std::as_const(m_entries)) {
-        if (e.strength <= 1)
+        if (e.hasPassword && e.strength <= 1)
             ++weak;
         if (isReused(e))
             ++reused;
+        if (e.hasTotp())
+            ++totp;
     }
     if (reuseChanged && !m_entries.isEmpty())
         emit dataChanged(index(0), index(int(m_entries.size()) - 1), {ReusedRole});
-    if (weak != m_weak || reused != m_reused) {
+    if (weak != m_weak || reused != m_reused || totp != m_totp) {
         m_weak = weak;
         m_reused = reused;
+        m_totp = totp;
         emit auditChanged();
     }
 }
@@ -214,7 +223,8 @@ void EntryFilterModel::setMode(int mode)
 bool EntryFilterModel::filterAcceptsRow(int row, const QModelIndex &parent) const
 {
     const QModelIndex index = sourceModel()->index(row, 0, parent);
-    if (m_mode == 1 && index.data(EntryListModel::StrengthRole).toInt() > 1)
+    if (m_mode == 1 && (!index.data(EntryListModel::HasPasswordRole).toBool()
+                        || index.data(EntryListModel::StrengthRole).toInt() > 1))
         return false;
     if (m_mode == 2 && !index.data(EntryListModel::ReusedRole).toBool())
         return false;
