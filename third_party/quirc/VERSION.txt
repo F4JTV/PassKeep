@@ -1,0 +1,4 @@
+quirc, QR-code recognition library by Daniel Beer (ISC licence, see LICENSE)
+https://github.com/dlbeer/quirc
+commit 92ebeb5430247769c13c7836e6855fd75b75c850 (2026-12-09), files of lib/ unchanged
+Built with QUIRC_MAX_REGIONS=65534 for photos and large screenshots.

@@ -113,8 +113,9 @@ private slots:
         e.password = QStringLiteral(" a;b,c\"d\ne ");
         e.url = QStringLiteral("https://exemple.fr");
         e.notes = QStringLiteral("ligne 1\r\nligne 2");
+        e.totp = QStringLiteral("otpauth://totp/Caf%C3%A9:moi@exemple.fr?secret=JBSWY3DPEHPK3PXP&issuer=Caf%C3%A9");
         const QByteArray csv = Csv::exportEntries({e});
-        QVERIFY(csv.startsWith("name,url,username,password,notes\r\n"));
+        QVERIFY(csv.startsWith("name,url,username,password,notes,totp\r\n"));
         const Csv::ImportResult r = Csv::importEntries(csv);
         QCOMPARE(r.entries.size(), 1);
         QCOMPARE(r.entries.at(0).service, e.service);
@@ -122,6 +123,48 @@ private slots:
         QCOMPARE(r.entries.at(0).password, e.password);
         QCOMPARE(r.entries.at(0).url, e.url);
         QCOMPARE(r.entries.at(0).notes, e.notes);
+        QCOMPARE(r.entries.at(0).totp, e.totp);
+        QCOMPARE(r.totpImported, 1);
+    }
+
+    void twoFactorKeys()
+    {
+        // Bitwarden: bare key, otpauth:// URI and steam:// key in login_totp.
+        const QByteArray bitwarden =
+            "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n"
+            ",,login,Banque,,,0,https://banque.example,jean@exemple.fr,p1,jbsw y3dp ehpk 3pxp\n"
+            ",,login,Forge,,,0,https://forge.example,dev,p2,\"otpauth://totp/Forge:dev?secret=JBSWY3DPEHPK3PXP&issuer=Forge&digits=8\"\n"
+            ",,login,Steam,,,0,,gamer,p3,steam://JBSWY3DPEHPK3PXP\n"
+            ",,login,Cassé,note,,0,,x,p4,pas une clé\n";
+        const Csv::ImportResult r = Csv::importEntries(bitwarden);
+        QCOMPARE(r.entries.size(), 4);
+        QCOMPARE(r.totpImported, 3);
+        QCOMPARE(r.totpRejected, 1);
+        // A bare key is labelled with the service and the identifier.
+        QCOMPARE(r.entries.at(0).totp,
+                 QStringLiteral("otpauth://totp/Banque:jean@exemple.fr?secret=JBSWY3DPEHPK3PXP&issuer=Banque"));
+        QCOMPARE(r.entries.at(1).totp,
+                 QStringLiteral("otpauth://totp/Forge:dev?secret=JBSWY3DPEHPK3PXP&issuer=Forge&digits=8"));
+        QVERIFY(r.entries.at(2).totp.contains(QLatin1String("encoder=steam")));
+        // What is not a key stays in the notes.
+        QVERIFY(r.entries.at(3).totp.isEmpty());
+        QCOMPARE(r.entries.at(3).notes, QStringLiteral("note\nClé de double authentification non reconnue : pas une clé"));
+
+        // KeePassXC (TOTP), 1Password (OTPAuth), Proton Pass (totp), Dashlane (otpSecret).
+        const QByteArray keepass =
+            "\"Group\",\"Title\",\"Username\",\"Password\",\"URL\",\"Notes\",\"TOTP\"\n"
+            "\"Root\",\"Mail\",\"moi\",\"pw\",\"\",\"\",\"otpauth://totp/Mail:moi?secret=JBSWY3DPEHPK3PXP&period=60\"\n";
+        QCOMPARE(Csv::importEntries(keepass).entries.at(0).totp,
+                 QStringLiteral("otpauth://totp/Mail:moi?secret=JBSWY3DPEHPK3PXP&issuer=Mail&period=60"));
+        const QByteArray onePassword = "Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes\n"
+                                       "Site,https://site.example,moi,pw,JBSWY3DPEHPK3PXP,false,false,,\n";
+        QVERIFY(!Csv::importEntries(onePassword).entries.at(0).totp.isEmpty());
+        const QByteArray proton = "type,name,url,email,username,password,note,totp,createTime,modifyTime,vault\n"
+                                  "login,Site,https://site.example,moi@exemple.fr,,pw,,JBSWY3DPEHPK3PXP,,,Perso\n";
+        QVERIFY(!Csv::importEntries(proton).entries.at(0).totp.isEmpty());
+        const QByteArray dashlane = "username,username2,username3,title,password,note,url,category,otpSecret\n"
+                                    "moi,,,Site,pw,,https://site.example,,JBSWY3DPEHPK3PXP\n";
+        QVERIFY(!Csv::importEntries(dashlane).entries.at(0).totp.isEmpty());
     }
 };
 

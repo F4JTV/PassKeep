@@ -204,8 +204,7 @@ private slots:
         QVERIFY(enable(s));
         const QByteArray blob = [&] {
             QFile f(s.quick->blobPath());
-            f.open(QIODevice::ReadOnly);
-            return f.readAll();
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
         }();
         const auto systemKeys = s.backend->keys;
         // Master password changed elsewhere (a copy of the vault from another device, say):

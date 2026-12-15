@@ -1,5 +1,6 @@
 #include "appsettings.h"
 #include "secureclipboard.h"
+#include "totp.h"
 #include "vault.h"
 
 #include <QClipboard>
@@ -25,6 +26,19 @@ QVariantMap entryData(const QString &service, const QString &identifier, const Q
         {QStringLiteral("notes"), QStringLiteral("note secrète")},
     };
 }
+
+// Google Authenticator export in two QR codes (see tests/tst_googlemigration.cpp), and an export
+// of one account.
+const QString Export1 = QStringLiteral(
+    "otpauth-migration://offline?data=Ci0KCkhlbGxvId6tvu8SEGFsaWNlQGdvb2dsZS5jb20aB0V4YW1wbGUgASgBMAIKNgoUMTIzNDU2Nzg5MDEy"
+    "MzQ1Njc4OTASEEdpdEh1YjpmNGp0di1kZXYaBkdpdEh1YiABKAEwAgotCiAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMhIDYm9iIAIoAjAC"
+    "EAEYAiAAKLlgTQECAwQ%3D");
+const QString Export2 = QStringLiteral(
+    "otpauth-migration://offline?data=CikKFDEyMzQ1Njc4OTAxMjM0NTY3ODkwEgN2cG4aBENvcnAgASgBMAE4BQopChQxMjM0NTY3ODkwMTIzNDU2"
+    "Nzg5MBIDb2xkGgZMZWdhY3kgBCgBMAIKNgoUcmFkaW8ta2V5LTAxMjM%2BPj4%2BPj4SGEZvcnVtIHJhZGlvOnJhZGlvYW1hdGV1ciABKAEwAhABGAIgASi5"
+    "YE0BAgME");
+const QString ExportOne = QStringLiteral(
+    "otpauth-migration://offline?data=Ci0KCkhlbGxvId6tvu8SEGFsaWNlQGdvb2dsZS5jb20aB0V4YW1wbGUgASgBMAIQARgBIAAoB00BAgME");
 
 } // namespace
 
@@ -281,6 +295,213 @@ private slots:
         vault->lock();
         QVERIFY(vault->destroyVault());
         QVERIFY(!vault->exists());
+    }
+
+    void twoFactorCodes()
+    {
+        auto vault = makeVault(QStringLiteral("t.pkv"));
+        vault->setClock([] { return qint64(1700000000); });   // codes checked with oathtool
+        QVERIFY(create(*vault, QStringLiteral("maître secret")));
+
+        // What the editor checks while the key is typed.
+        QVERIFY(vault->checkTotp(QStringLiteral("  ")).value(QStringLiteral("empty")).toBool());
+        QVariantMap check = vault->checkTotp(QStringLiteral("jbsw y3dp ehpk 3pxp"));
+        QVERIFY(check.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(check.value(QStringLiteral("code")).toString(), QStringLiteral("324550"));
+        QCOMPARE(check.value(QStringLiteral("display")).toString(), QStringLiteral("324 550"));
+        QCOMPARE(check.value(QStringLiteral("remaining")).toInt(), 10);
+        check = vault->checkTotp(QStringLiteral("otpauth://totp/Forge:dev?secret=JBSWY3DPEHPK3PXP&issuer=Forge"));
+        QCOMPARE(check.value(QStringLiteral("issuer")).toString(), QStringLiteral("Forge"));
+        QCOMPARE(check.value(QStringLiteral("account")).toString(), QStringLiteral("dev"));
+        check = vault->checkTotp(QStringLiteral("0000"));
+        QVERIFY(!check.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!check.value(QStringLiteral("error")).toString().isEmpty());
+
+        // A wrong key is refused; a right one is kept sealed.
+        QVariantMap data = entryData(QStringLiteral("Banque"), QStringLiteral("jean@exemple.fr"), QStringLiteral("Mdp-très-secret-1"));
+        data.insert(QStringLiteral("totp"), QStringLiteral("pas une clé"));
+        QVariantMap r = vault->saveEntry(data);
+        QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        QVERIFY(r.value(QStringLiteral("error")).toString().startsWith(QStringLiteral("Clé de double authentification")));
+        QCOMPARE(vault->count(), 0);
+        data.insert(QStringLiteral("totp"), QStringLiteral("jbsw y3dp ehpk 3pxp"));
+        r = vault->saveEntry(data);
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(), qPrintable(r.value(QStringLiteral("error")).toString()));
+        const QString id = r.value(QStringLiteral("id")).toString();
+        QVERIFY(vault->entry(id).value(QStringLiteral("hasTotp")).toBool());
+        QVERIFY(vault->model()->index(0).data(EntryListModel::HasTotpRole).toBool());
+        QCOMPARE(vault->totpKey(id), QStringLiteral("JBSW Y3DP EHPK 3PXP"));
+        QVariantMap code = vault->totp(id);
+        QVERIFY(code.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(code.value(QStringLiteral("code")).toString(), QStringLiteral("324550"));
+        QCOMPARE(code.value(QStringLiteral("period")).toInt(), 30);
+        QVERIFY(vault->copyTotp(id));
+        QCOMPARE(QGuiApplication::clipboard()->text(), QStringLiteral("324550"));
+        m_clipboard->clearNow();
+
+        // Other settings are kept as an otpauth:// URI.
+        QVariantMap other = entryData(QStringLiteral("Forge"), QStringLiteral("dev"), QStringLiteral("pw-forge-123"), QStringLiteral("username"));
+        other.insert(QStringLiteral("totp"), QStringLiteral("otpauth://totp/?secret=JBSWY3DPEHPK3PXP&algorithm=SHA256&digits=8&period=60"));
+        const QString otherId = vault->saveEntry(other).value(QStringLiteral("id")).toString();
+        QCOMPARE(vault->totp(otherId).value(QStringLiteral("code")).toString(), QStringLiteral("71205722"));
+        QCOMPARE(vault->totpKey(otherId),
+                 QStringLiteral("otpauth://totp/Forge:dev?secret=JBSWY3DPEHPK3PXP&issuer=Forge&algorithm=SHA256&digits=8&period=60"));
+
+        // Not readable on disk, read back after locking.
+        QFile file(vault->path());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray bytes = file.readAll();
+        QVERIFY(!bytes.contains("JBSWY3DP"));
+        QVERIFY(!bytes.contains("otpauth"));
+        vault->lock();
+        QVERIFY(!vault->totp(id).value(QStringLiteral("ok")).toBool());
+        QVERIFY(unlock(*vault, QStringLiteral("maître secret")).first);
+        QCOMPARE(vault->totp(id).value(QStringLiteral("code")).toString(), QStringLiteral("324550"));
+
+        // Through an encrypted backup.
+        const QUrl backup = QUrl::fromLocalFile(m_dir.filePath(QStringLiteral("totp.passkeep")));
+        QSignalSpy exported(vault.get(), &Vault::exportFinished);
+        vault->exportBackup(backup, QStringLiteral("sauvegarde"));
+        QVERIFY(exported.wait(10000));
+        QVERIFY(exported.at(0).at(0).toBool());
+        auto target = makeVault(QStringLiteral("t2.pkv"));
+        target->setClock([] { return qint64(1700000000); });
+        QVERIFY(create(*target, QStringLiteral("autre maître")));
+        QSignalSpy ready(target.get(), &Vault::importReady);
+        target->readBackup(backup, QStringLiteral("sauvegarde"));
+        QVERIFY(ready.wait(10000));
+        target->applyImport(Vault::KeepBoth);
+        QCOMPARE(target->count(), 2);
+        QCOMPARE(target->totp(id).value(QStringLiteral("code")).toString(), QStringLiteral("324550"));
+
+        // Removing the key.
+        data.insert(QStringLiteral("id"), id);
+        data.insert(QStringLiteral("totp"), QString());
+        QVERIFY(vault->saveEntry(data).value(QStringLiteral("ok")).toBool());
+        QVERIFY(!vault->entry(id).value(QStringLiteral("hasTotp")).toBool());
+        QVERIFY(vault->totpKey(id).isEmpty());
+        QVERIFY(!vault->copyTotp(id));
+    }
+
+    void entriesWithoutPassword()
+    {
+        auto vault = makeVault(QStringLiteral("np.pkv"));
+        QVERIFY(create(*vault, QStringLiteral("maître secret")));
+        QVariantMap data = entryData(QStringLiteral("Banque"), QStringLiteral("jean@exemple.fr"), QString());
+        QVariantMap r = vault->saveEntry(data);
+        QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(r.value(QStringLiteral("error")).toString(),
+                 QStringLiteral("Indiquez le mot de passe (ou une clé de double authentification)."));
+        // A two-factor key alone is enough; such an entry is not counted as a weak password.
+        data.insert(QStringLiteral("totp"), QStringLiteral("JBSWY3DPEHPK3PXP"));
+        r = vault->saveEntry(data);
+        QVERIFY(r.value(QStringLiteral("ok")).toBool());
+        const QString id = r.value(QStringLiteral("id")).toString();
+        QVERIFY(!vault->entry(id).value(QStringLiteral("hasPassword")).toBool());
+        QCOMPARE(vault->weakCount(), 0);
+        QVERIFY(!vault->copyPassword(id) || vault->password(id).isEmpty());
+        vault->saveEntry(entryData(QStringLiteral("Forum"), QStringLiteral("x@exemple.fr"), QStringLiteral("azerty")));
+        QCOMPARE(vault->weakCount(), 1);
+    }
+
+    void googleAuthenticatorImport()
+    {
+        auto vault = makeVault(QStringLiteral("ga.pkv"));
+        vault->setClock([] { return qint64(1700000000); });
+        QVERIFY(create(*vault, QStringLiteral("maître secret")));
+        auto add = [&](const QString &service, const QString &identifier, const QString &totp) {
+            QVariantMap data = entryData(service, identifier, QStringLiteral("Mdp-très-secret-") + service,
+                                         identifier.contains(QLatin1Char('@')) ? QStringLiteral("email") : QStringLiteral("username"));
+            data.insert(QStringLiteral("totp"), totp);
+            const QVariantMap r = vault->saveEntry(data);
+            return r.value(QStringLiteral("id")).toString();
+        };
+        const QString github = add(QStringLiteral("Git Hub"), QStringLiteral("f4jtv-dev"), QString());
+        const QString example = add(QStringLiteral("Example"), QStringLiteral("alice@google.com"), QStringLiteral("GEZDGNBVGY3TQOJQ"));
+        const QString forum = add(QStringLiteral("Le forum"), QStringLiteral("autre"), QStringLiteral("OJQWI2LPFVVWK6JNGAYTEMZ6HY7D4PR6"));
+        QVERIFY(!github.isEmpty() && !example.isEmpty() && !forum.isEmpty());
+        const int weakBefore = vault->weakCount();
+
+        // First QR code, twice, then the second one.
+        QVariantMap r = vault->addMigration(Export1);
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(), qPrintable(r.value(QStringLiteral("error")).toString()));
+        QCOMPARE(r.value(QStringLiteral("added")).toInt(), 3);
+        QCOMPARE(r.value(QStringLiteral("index")).toInt(), 1);
+        QCOMPARE(r.value(QStringLiteral("size")).toInt(), 2);
+        QCOMPARE(vault->migrationProgress().value(QStringLiteral("missing")).toString(), QStringLiteral("2"));
+        r = vault->addMigration(Export1);
+        QCOMPARE(r.value(QStringLiteral("added")).toInt(), 0);
+        QCOMPARE(r.value(QStringLiteral("already")).toInt(), 3);
+        QVERIFY(vault->addMigration(Export2).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(vault->migrationProgress().value(QStringLiteral("read")).toInt(), 2);
+        QVERIFY(vault->migrationProgress().value(QStringLiteral("missing")).toString().isEmpty());
+        QVERIFY(!vault->addMigration(QStringLiteral("otpauth-migration://offline?data=EAE%3D")).value(QStringLiteral("ok")).toBool());
+
+        const QVariantList accounts = vault->migrationAccounts();
+        QCOMPARE(accounts.size(), 6);
+        auto status = [&](int i) { return accounts.at(i).toMap().value(QStringLiteral("status")).toString(); };
+        QCOMPARE(status(0), QStringLiteral("replace"));      // Example: another key already there
+        QCOMPARE(accounts.at(0).toMap().value(QStringLiteral("target")).toString(), QStringLiteral("Example (alice@google.com)"));
+        QCOMPARE(status(1), QStringLiteral("attach"));       // GitHub ~ "Git Hub", same identifier
+        QCOMPARE(status(2), QStringLiteral("new"));          // bob, nowhere in the vault
+        QCOMPARE(status(3), QStringLiteral("unsupported"));  // HOTP
+        QCOMPARE(status(4), QStringLiteral("unsupported"));  // MD5
+        QCOMPARE(status(5), QStringLiteral("same"));         // same key as "Le forum", other name
+        QVERIFY(!accounts.at(0).toMap().value(QStringLiteral("selected")).toBool());
+        QCOMPARE(vault->migrationSelectedCount(), 2);
+        vault->selectMigrationAccount(0, true);
+        QCOMPARE(vault->migrationSelectedCount(), 3);
+
+        r = vault->applyMigration();
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(), qPrintable(r.value(QStringLiteral("error")).toString()));
+        QCOMPARE(r.value(QStringLiteral("attached")).toInt(), 1);
+        QCOMPARE(r.value(QStringLiteral("replaced")).toInt(), 1);
+        QCOMPARE(r.value(QStringLiteral("created")).toInt(), 1);
+        QVERIFY(vault->migrationAccounts().isEmpty());
+        QCOMPARE(vault->count(), 4);
+        QCOMPARE(vault->weakCount(), weakBefore);
+
+        Totp::Params githubKey;
+        githubKey.secret = "12345678901234567890";
+        QCOMPARE(vault->totp(github).value(QStringLiteral("code")).toString(), Totp::code(githubKey, 1700000000));
+        QCOMPARE(vault->password(github), QStringLiteral("Mdp-très-secret-Git Hub"));   // password kept
+        QCOMPARE(vault->totp(example).value(QStringLiteral("code")).toString(), QStringLiteral("324550"));
+
+        // The new entry: service and identifier from the account, no password, 8-digit SHA-256 code.
+        QString bob;
+        for (int row = 0; row < vault->model()->rowCount(); ++row) {
+            const QModelIndex index = vault->model()->index(row);
+            if (index.data(EntryListModel::IdentifierRole).toString() == QLatin1String("bob"))
+                bob = index.data(EntryListModel::IdRole).toString();
+        }
+        QVERIFY(!bob.isEmpty());
+        QCOMPARE(vault->entry(bob).value(QStringLiteral("service")).toString(), QStringLiteral("bob"));
+        QVERIFY(!vault->entry(bob).value(QStringLiteral("hasPassword")).toBool());
+        QCOMPARE(vault->totp(bob).value(QStringLiteral("code")).toString().size(), 8);
+
+        // Saved: still there after a lock.
+        vault->lock();
+        QVERIFY(unlock(*vault, QStringLiteral("maître secret")).first);
+        QCOMPARE(vault->count(), 4);
+        QCOMPARE(vault->totp(bob).value(QStringLiteral("period")).toInt(), 30);
+
+        // Locking forgets accounts read but not imported.
+        QVERIFY(vault->addMigration(Export1).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(vault->migrationAccounts().size(), 3);
+        vault->lock();
+        QVERIFY(vault->migrationAccounts().isEmpty());
+    }
+
+    void editorKeyFromExport()
+    {
+        auto vault = makeVault(QStringLiteral("ge.pkv"));
+        QVariantMap r = vault->keyFromMigration(ExportOne);
+        QVERIFY(r.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(r.value(QStringLiteral("text")).toString(),
+                 QStringLiteral("otpauth://totp/Example:alice@google.com?secret=JBSWY3DPEHPK3PXP&issuer=Example"));
+        r = vault->keyFromMigration(Export1);
+        QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        QVERIFY(r.value(QStringLiteral("error")).toString().contains(QLatin1String("3 comptes")));
     }
 
     void clipboardIsCleared()
