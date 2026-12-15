@@ -88,6 +88,16 @@ Page {
     }
 
     Connections {
+        target: Biometrics
+        function onEnableFinished(ok, message) {
+            if (ok)
+                page.toast(qsTr("Déverrouillage avec %1 activé.").arg(Biometrics.methodName))
+            else if (message.length > 0)
+                page.alert(qsTr("Biométrie non activée"), message)
+        }
+    }
+
+    Connections {
         target: Vault
         function onExportFinished(ok, message) {
             if (ok)
@@ -108,6 +118,63 @@ Page {
     ScrollPage {
         anchors.fill: parent
         extraBottom: ApplicationWindow.window ? ApplicationWindow.window.bottomOverlay : 0
+
+        SectionCard {
+            title: qsTr("Déverrouillage du coffre")
+            visible: Biometrics.supported
+
+            RadioButton {
+                Layout.fillWidth: true
+                text: qsTr("Mot de passe maître")
+                checkable: false
+                checked: !Biometrics.enabled
+                enabled: !Biometrics.busy
+                onClicked: {
+                    if (!Biometrics.enabled)
+                        return
+                    Biometrics.disable()
+                    page.toast(qsTr("Déverrouillage par mot de passe maître uniquement."))
+                }
+            }
+            RadioButton {
+                id: biometricChoice
+                Layout.fillWidth: true
+                text: Biometrics.choiceLabel
+                checkable: false
+                checked: Biometrics.enabled
+                enabled: (Biometrics.available || Biometrics.enabled) && !Biometrics.busy
+                onClicked: {
+                    if (!Biometrics.enabled)
+                        Biometrics.enable()
+                }
+                contentItem: Label {
+                    leftPadding: biometricChoice.indicator.width + biometricChoice.spacing
+                    text: biometricChoice.text
+                    wrapMode: Text.WordWrap
+                    verticalAlignment: Text.AlignVCenter
+                    opacity: biometricChoice.enabled ? 1 : 0.5
+                }
+            }
+            BusyIndicator {
+                Layout.alignment: Qt.AlignHCenter
+                visible: Biometrics.busy
+                running: visible
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: !Biometrics.available && !Biometrics.enabled
+                text: Biometrics.unavailableReason
+                color: Theme.warning
+                wrapMode: Text.WordWrap
+            }
+            Label {
+                Layout.fillWidth: true
+                text: Biometrics.explanation
+                color: Material.secondaryTextColor
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+            }
+        }
 
         SectionCard {
             title: qsTr("Sécurité")

@@ -2,7 +2,7 @@
 ; Normally run by build_windows.bat, which passes AppVersion, SourceDir and OutputDir.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.2.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\Passkeep"

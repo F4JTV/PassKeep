@@ -75,7 +75,7 @@ Priority: optional
 Architecture: $ARCH
 Installed-Size: $SIZE
 Depends: $SHLIBS, $QML_DEPS
-Recommends: qt6-translations-l10n, qt6-wayland, qt6-gtk-platformtheme
+Recommends: qt6-translations-l10n, qt6-wayland, qt6-gtk-platformtheme, fprintd
 Maintainer: Passkeep Community <passkeep@users.noreply.github.com>
 Description: Password manager protected by a master password
  Passkeep keeps identifiers (email addresses or user names) and their
@@ -83,6 +83,8 @@ Description: Password manager protected by a master password
  from a master password by Argon2id. It generates passwords under
  constraints (length, upper case, digits, special characters), and imports
  or exports encrypted backups and CSV files of other password managers.
+ With a fingerprint reader handled by fprintd, the vault can be unlocked with
+ a finger once the master password has been typed in the session.
 EOF
 
 find "$STAGE" -type d -exec chmod 755 {} +

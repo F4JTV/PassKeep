@@ -10,6 +10,7 @@ ApplicationWindow {
     // Height of the clipboard banner, so pages keep their buttons above it.
     readonly property int bottomOverlay: clipboardBanner.visible ? clipboardBanner.height : 0
     property string currentScreen: ""
+    property bool firstUnlock: true
 
     function toast(message) {
         toastPopup.show(message)
@@ -32,7 +33,11 @@ ApplicationWindow {
         var component = next === "running" ? runningComponent
                       : next === "vault" ? vaultComponent
                       : next === "unlock" ? unlockComponent : setupComponent
-        mainStack.replace(null, component, {}, StackView.Immediate)
+        // The biometric prompt opens by itself at start only, not after a lock in front of the user.
+        var properties = next === "unlock" ? { "promptNow": firstUnlock } : {}
+        if (next === "unlock" || next === "vault")
+            firstUnlock = false
+        mainStack.replace(null, component, properties, StackView.Immediate)
     }
 
     width: 480
@@ -105,6 +110,13 @@ ApplicationWindow {
     }
 
     Connections {
+        target: Biometrics
+        function onNotice(message) {
+            window.toast(message)
+        }
+    }
+
+    Connections {
         target: Clipboard
         function onCopied(sensitive) {
             window.toast(sensitive && Prefs.clipboardSeconds > 0
@@ -147,6 +159,9 @@ ApplicationWindow {
         id: toastPopup
         bottomOffset: window.bottomOverlay
     }
+
+    // Linux: the fingerprint prompt is drawn by the application.
+    FingerprintPrompt {}
 
     ConfirmDialog {
         id: alertDialog
